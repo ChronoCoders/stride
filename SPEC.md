@@ -243,6 +243,27 @@ c0 = b0 + b2    c1 = b1 + b3
 y  = c0 + c1
 ```
 
+**The lane assignment is exact, not a grouping.** The vector kernel matches
+lane for lane. It does not get to satisfy the constraint by reproducing only
+the even/odd split the reduction tree happens to induce.
+
+Observed while mutation testing unit 1: rotating the lane assignment, so
+weight `k` lands in lane `(k + r) % 8`, produces bit-identical output for
+**finite** inputs. Every rotation either preserves the tree's even and odd
+groups or exchanges them, and exchanging them only commutes operands.
+
+That equivalence is finite-only and is not a licence to relax anything. On
+x86, `addps` propagates the *first* source operand's payload when both sources
+are NaN, so commuting operands is observable whenever a NaN reaches the adder.
+The final `c0 + c1` is precisely where the exchange happens, so it is precisely
+where the argument breaks. A kernel relying on rotation invariance would agree
+with the reference on every finite test and diverge on the first NaN.
+
+The note is recorded because it explains why one mutation in unit 1 was not
+caught, not because the constraint bends. Unit 4's cross-check is the only hard
+correctness gate in this project and it does not get relaxed to buy freedom
+nothing needs.
+
 **Per-weight expression order.** Both kernels compute
 `((q - 8) as f32 * scale) * x[k]` and then add. Two separate multiplies, in
 that order. Not `q * (scale * x)`, which rounds differently.
@@ -306,6 +327,16 @@ is absent at runtime, and skipping prints a warning.
 Randomness is a small in-crate xorshift seeded with a fixed constant. No
 `rand` crate. **The seed is printed with the results**, on success as well as
 on failure, so any run can be reproduced exactly from its own output.
+
+**Random corpora contain finite scales only.** Every generated f16 scale is
+finite by construction: infinity and NaN are excluded before a block is
+packed, and a test asserts that the generators cannot emit them. This is not
+squeamishness about hard cases. `to_bits()` comparison is payload sensitive,
+and NaN payload propagation through an adder is operand-order dependent on
+x86, so a NaN in a random corpus would produce mismatches that say nothing
+about the kernel under test. Infinity and NaN decoding is covered instead by
+explicit bit patterns compared against explicit expected values, where the
+payload is stated rather than generated.
 
 ## Streaming read baseline
 
