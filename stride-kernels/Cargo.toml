@@ -1,0 +1,9 @@
+[package]
+name = "stride-kernels"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[lib]
+name = "stride"
+path = "src/lib.rs"
