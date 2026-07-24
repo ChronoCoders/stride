@@ -5,56 +5,14 @@
 //! the slow obvious way, and the f16 decode is built from arithmetic rather
 //! than from bit assembly, so a bug in the bit twiddling cannot hide in both.
 
+mod common;
+
+use common::{Rng, SEED, pack_block, random_weights, random_x, uniform_weights};
 use stride::GemvError;
 use stride::LANES;
 use stride::q4_0::{BLOCK_BYTES, QK, dequant_block, f16_to_f32};
 use stride::reduce_lanes;
 use stride::scalar::gemv;
-
-const SEED: u64 = 0x5729_3f1b_a4c6_d801;
-
-struct Rng(u64);
-
-impl Rng {
-    fn next(&mut self) -> u64 {
-        let mut s = self.0;
-        s ^= s << 13;
-        s ^= s >> 7;
-        s ^= s << 17;
-        self.0 = s;
-        s
-    }
-
-    /// Any f16 bit pattern except infinity and NaN.
-    fn finite_f16(&mut self) -> u16 {
-        let bits = self.next() as u16;
-        if bits & 0x7c00 == 0x7c00 {
-            bits & !0x0400
-        } else {
-            bits
-        }
-    }
-
-    /// An f16 with magnitude at or below 2, so GEMV sums stay well clear of
-    /// overflow and a mismatch means a real disagreement.
-    fn modest_f16(&mut self) -> u16 {
-        let bits = self.next();
-        let exp = 1 + (bits >> 20) as u32 % 15;
-        ((bits as u16) & 0x83ff) | (exp as u16) << 10
-    }
-
-    fn unit_f32(&mut self) -> f32 {
-        (self.next() >> 40) as f32 / 8_388_608.0 - 1.0
-    }
-
-    fn nibbles(&mut self) -> [u8; QK] {
-        let mut out = [0u8; QK];
-        for n in out.iter_mut() {
-            *n = (self.next() & 0x0f) as u8;
-        }
-        out
-    }
-}
 
 fn f16_obvious(bits: u16) -> f32 {
     let sign = if bits & 0x8000 == 0 { 1.0f32 } else { -1.0 };
@@ -75,28 +33,6 @@ fn expand_block(block: &[u8]) -> Vec<f32> {
             let packed = block[2 + w % (QK / 2)];
             let nibble = if w < QK / 2 { packed & 0x0f } else { packed >> 4 };
             (nibble as i32 - 8) as f32 * scale
-        })
-        .collect()
-}
-
-fn pack_block(scale_bits: u16, nibbles: &[u8; QK]) -> [u8; BLOCK_BYTES] {
-    let mut block = [0u8; BLOCK_BYTES];
-    block[0..2].copy_from_slice(&scale_bits.to_le_bytes());
-    for i in 0..QK / 2 {
-        block[2 + i] = (nibbles[i] & 0x0f) | (nibbles[i + QK / 2] & 0x0f) << 4;
-    }
-    block
-}
-
-fn uniform_weights(m: usize, k: usize, scale_bits: u16, nibbles: &[u8; QK]) -> Vec<u8> {
-    pack_block(scale_bits, nibbles).repeat(m * k.div_ceil(QK))
-}
-
-fn random_weights(rng: &mut Rng, m: usize, k: usize) -> Vec<u8> {
-    (0..m * k.div_ceil(QK))
-        .flat_map(|_| {
-            let scale = rng.modest_f16();
-            pack_block(scale, &rng.nibbles())
         })
         .collect()
 }
@@ -297,7 +233,7 @@ fn single_block_single_row() {
     let mut rng = Rng(SEED);
     let w = random_weights(&mut rng, 1, QK);
     assert_eq!(w.len(), BLOCK_BYTES);
-    let x: Vec<f32> = (0..QK).map(|_| rng.unit_f32()).collect();
+    let x = random_x(&mut rng, QK);
     check(&w, &x, 1, QK);
 }
 
@@ -308,7 +244,7 @@ fn k_not_a_multiple_of_the_block() {
         let m = 3;
         let w = random_weights(&mut rng, m, k);
         assert_eq!(w.len(), m * k.div_ceil(QK) * BLOCK_BYTES);
-        let x: Vec<f32> = (0..k).map(|_| rng.unit_f32()).collect();
+        let x = random_x(&mut rng, k);
         check(&w, &x, m, k);
     }
 }
@@ -327,7 +263,7 @@ fn single_row_wide_k() {
     let mut rng = Rng(SEED);
     let k = 4096;
     let w = random_weights(&mut rng, 1, k);
-    let x: Vec<f32> = (0..k).map(|_| rng.unit_f32()).collect();
+    let x = random_x(&mut rng, k);
     check(&w, &x, 1, k);
 }
 
@@ -337,7 +273,7 @@ fn random_shapes_match_the_expansion() {
     let mut rng = Rng(SEED);
     for (m, k) in [(1, 32), (1, 33), (2, 64), (5, 96), (17, 128), (64, 291)] {
         let w = random_weights(&mut rng, m, k);
-        let x: Vec<f32> = (0..k).map(|_| rng.unit_f32()).collect();
+        let x = random_x(&mut rng, k);
         check(&w, &x, m, k);
     }
 }

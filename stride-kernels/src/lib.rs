@@ -9,6 +9,7 @@ use std::fmt;
 
 pub mod q4_0;
 pub mod scalar;
+pub mod simd;
 
 /// Lane count of the fixed accumulation order.
 pub const LANES: usize = 8;
@@ -24,6 +25,9 @@ pub enum GemvError {
     InputLen { expected: usize, actual: usize },
     /// `y` is not `m` elements.
     OutputLen { expected: usize, actual: usize },
+    /// A CPU feature the kernel is compiled around is absent at runtime. The
+    /// kernel refuses rather than dispatching to a different one.
+    Unsupported { feature: &'static str },
 }
 
 impl fmt::Display for GemvError {
@@ -41,8 +45,54 @@ impl fmt::Display for GemvError {
             Self::OutputLen { expected, actual } => {
                 write!(f, "y must have {expected} elements, got {actual}")
             }
+            Self::Unsupported { feature } => {
+                write!(f, "cpu feature {feature} required but not detected")
+            }
         }
     }
+}
+
+/// Validated row geometry: how a q4_0 GEMV of these dimensions is laid out.
+pub struct Layout {
+    /// Blocks per row, `k.div_ceil(32)`.
+    pub blocks: usize,
+    /// Bytes per row, `blocks * 18`.
+    pub row_bytes: usize,
+}
+
+/// Checks the dimensions and buffer lengths shared by every kernel, so no
+/// kernel invents its own idea of the layout.
+pub fn validate(
+    w: &[u8],
+    x: &[f32],
+    y: &[f32],
+    m: usize,
+    k: usize,
+) -> Result<Layout, GemvError> {
+    if m == 0 || k == 0 {
+        return Err(GemvError::ZeroDim { m, k });
+    }
+    let blocks = k.div_ceil(q4_0::QK);
+    let row_bytes = blocks * q4_0::BLOCK_BYTES;
+    if w.len() != m * row_bytes {
+        return Err(GemvError::WeightLen {
+            expected: m * row_bytes,
+            actual: w.len(),
+        });
+    }
+    if x.len() != k {
+        return Err(GemvError::InputLen {
+            expected: k,
+            actual: x.len(),
+        });
+    }
+    if y.len() != m {
+        return Err(GemvError::OutputLen {
+            expected: m,
+            actual: y.len(),
+        });
+    }
+    Ok(Layout { blocks, row_bytes })
 }
 
 /// Collapses the eight lane accumulators to one value.

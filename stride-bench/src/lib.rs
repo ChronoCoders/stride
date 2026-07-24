@@ -11,7 +11,7 @@ pub mod stream;
 
 /// Count of `unsafe` blocks across the workspace, checked against the sources
 /// by `tests/unsafe_count.rs`.
-pub const UNSAFE_BLOCKS: usize = 0;
+pub const UNSAFE_BLOCKS: usize = 8;
 
 /// Why a probe could not produce a trustworthy reading.
 ///

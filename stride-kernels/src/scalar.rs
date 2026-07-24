@@ -1,7 +1,7 @@
 //! Scalar reference GEMV. Correctness only.
 
 use crate::q4_0::{BLOCK_BYTES, QK, dequant_block};
-use crate::{GemvError, LANES, reduce_lanes};
+use crate::{GemvError, LANES, reduce_lanes, validate};
 
 /// Computes `y = W * x`, where `W` is `m` rows of `k` q4_0 weights and `x`
 /// and `y` are `f32`.
@@ -10,29 +10,7 @@ use crate::{GemvError, LANES, reduce_lanes};
 /// `k.div_ceil(32) * 18` bytes. When `k` is not a multiple of 32 the quants
 /// past `k - 1` in the last block are neither read nor contributed.
 pub fn gemv(w: &[u8], x: &[f32], y: &mut [f32], m: usize, k: usize) -> Result<(), GemvError> {
-    if m == 0 || k == 0 {
-        return Err(GemvError::ZeroDim { m, k });
-    }
-    let blocks = k.div_ceil(QK);
-    let row_bytes = blocks * BLOCK_BYTES;
-    if w.len() != m * row_bytes {
-        return Err(GemvError::WeightLen {
-            expected: m * row_bytes,
-            actual: w.len(),
-        });
-    }
-    if x.len() != k {
-        return Err(GemvError::InputLen {
-            expected: k,
-            actual: x.len(),
-        });
-    }
-    if y.len() != m {
-        return Err(GemvError::OutputLen {
-            expected: m,
-            actual: y.len(),
-        });
-    }
+    let row_bytes = validate(w, x, y, m, k)?.row_bytes;
 
     for (row, out) in y.iter_mut().enumerate() {
         let start = row * row_bytes;
