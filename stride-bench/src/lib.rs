@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 pub mod cache;
 pub mod env;
+pub mod gemv;
 pub mod stream;
 
 /// Count of `unsafe` blocks across the workspace, checked against the sources
