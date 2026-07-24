@@ -4,9 +4,10 @@
 use std::time::Duration;
 
 use stride::scalar;
+use stride_bench::cache::L3;
 use stride_bench::gemv::{
-    SHAPES, TIMED_RUNS, Timing, WARMUP_RUNS, bench, bytes_read, gbps, percentile, pool_instances,
-    rotation_index, time_call, weight_bytes,
+    SHAPES, TIMED_RUNS, Timing, WARMUP_RUNS, bench, bytes_read, gbps, percentile, plan_shape,
+    pool_instances, rotation_index, time_call, weight_bytes,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -106,6 +107,52 @@ fn sizing_uses_aggregate_not_a_smaller_slice() {
     let wb = 8 * MIB;
     assert!(pool_instances(wb, 32 * MIB) >= pool_instances(wb, 4 * MIB));
     assert_eq!(pool_instances(wb, 32 * MIB), 8);
+}
+
+/// A chiplet topology whose aggregate and per-instance slice differ, so the two
+/// cannot be confused for each other.
+fn chiplet() -> L3 {
+    L3 {
+        slice_bytes: 32 * MIB,
+        aggregate_bytes: 256 * MIB,
+        instances: 8,
+        slice_cpus: "0-7".to_owned(),
+    }
+}
+
+#[test]
+fn plan_sizes_from_aggregate_not_the_slice() {
+    let l3 = chiplet();
+    let wb = weight_bytes(14336, 4096); // 31.5 MiB, below both slice and aggregate
+
+    let plan = plan_shape(wb, &l3);
+    // Aggregate is 256 MiB, so 2x is 512 MiB and the pool needs ceil(512/31.5) copies.
+    assert_eq!(plan.instances, pool_instances(wb, l3.aggregate_bytes));
+    // Sizing from the 32 MiB slice would ask for far fewer copies; the plan must
+    // not match that.
+    assert_ne!(plan.instances, pool_instances(wb, l3.slice_bytes));
+    assert!(plan.instances > pool_instances(wb, l3.slice_bytes));
+
+    assert_eq!(plan.pool_bytes, wb * plan.instances as u64);
+    assert!(plan.pool_bytes >= 2 * l3.aggregate_bytes, "pool under 2x aggregate");
+    assert!(plan.rotation_applied);
+    let expected = plan.pool_bytes as f64 / l3.aggregate_bytes as f64;
+    assert_eq!(plan.rotation_multiple, expected);
+}
+
+#[test]
+fn plan_slice_would_underrotate_and_measure_cache() {
+    // Concretely: on this topology, sizing from the slice hands back a pool that
+    // does not clear 2x aggregate, which is the cache-measuring defect.
+    let l3 = chiplet();
+    let wb = weight_bytes(14336, 4096);
+    let from_slice = pool_instances(wb, l3.slice_bytes);
+    assert!(
+        wb * from_slice as u64 <= 2 * l3.aggregate_bytes,
+        "slice-sized pool should fall short of 2x aggregate"
+    );
+    // The real plan does clear it.
+    assert!(plan_shape(wb, &l3).pool_bytes >= 2 * l3.aggregate_bytes);
 }
 
 #[test]

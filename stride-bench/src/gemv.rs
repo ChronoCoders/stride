@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use stride::{GemvError, scalar, simd};
 
+use crate::cache::L3;
 use crate::stream::{self, Baseline};
 
 /// Untimed runs before timing, so the first timed run is not charged for
@@ -171,6 +172,36 @@ pub fn time_call<T>(f: impl FnOnce() -> T) -> (T, Duration) {
     (out, elapsed)
 }
 
+/// The rotation plan for one shape: how many copies, how much memory, and
+/// whether the pool clears twice aggregate L3.
+pub struct ShapePlan {
+    pub instances: usize,
+    pub pool_bytes: u64,
+    pub rotation_multiple: f64,
+    pub rotation_applied: bool,
+}
+
+/// Plans a shape's rotation pool from cache topology.
+///
+/// Sizing is taken from **aggregate** L3, never the per-instance slice: on a
+/// chiplet part a single thread sees only its slice, but sizing to the
+/// aggregate over-rotates, and over-rotation is the safe direction. Taking the
+/// slice here would shrink every pool by the instance count and let the shapes
+/// measure cache on exactly the machines the rotation exists for.
+///
+/// Takes topology as data. It does not read sysfs; detection stays in the
+/// caller.
+pub fn plan_shape(weight_bytes: u64, l3: &L3) -> ShapePlan {
+    let instances = pool_instances(weight_bytes, l3.aggregate_bytes);
+    let pool_bytes = weight_bytes * instances as u64;
+    ShapePlan {
+        instances,
+        pool_bytes,
+        rotation_multiple: pool_bytes as f64 / l3.aggregate_bytes as f64,
+        rotation_applied: pool_bytes >= 2 * l3.aggregate_bytes,
+    }
+}
+
 /// One shape's full measurement.
 pub struct ShapeResult {
     pub name: &'static str,
@@ -202,19 +233,20 @@ pub struct Report {
 /// gone before any rotation pool is allocated; the two large allocations never
 /// coexist. `assemble` takes the baseline by value, which is what fixes that
 /// order.
-pub fn measure(aggregate_l3: u64, l3_streaming_bytes: u64) -> Result<Report, GemvError> {
-    let baseline = stream::baseline(l3_streaming_bytes, stream::WARMUP_PASSES.max(1) + 9);
-    assemble(baseline, l3_streaming_bytes, aggregate_l3)
+pub fn measure(l3: &L3) -> Result<Report, GemvError> {
+    let streaming_bytes = stream::buffer_bytes(l3.aggregate_bytes);
+    let baseline = stream::baseline(streaming_bytes, stream::WARMUP_PASSES.max(1) + 9);
+    assemble(baseline, streaming_bytes, l3)
 }
 
-fn assemble(baseline: Baseline, baseline_bytes: u64, aggregate_l3: u64) -> Result<Report, GemvError> {
+fn assemble(baseline: Baseline, baseline_bytes: u64, l3: &L3) -> Result<Report, GemvError> {
     let mut rng = Rng(SEED);
     let mut shapes = Vec::with_capacity(SHAPES.len());
 
     for shape in &SHAPES {
         let wb = weight_bytes(shape.m, shape.k);
-        let instances = pool_instances(wb, aggregate_l3);
-        let pool: Vec<Vec<u8>> = (0..instances)
+        let plan = plan_shape(wb, l3);
+        let pool: Vec<Vec<u8>> = (0..plan.instances)
             .map(|_| {
                 let mut buf = vec![0u8; wb as usize];
                 fill_weights(&mut buf, &mut rng);
@@ -222,7 +254,6 @@ fn assemble(baseline: Baseline, baseline_bytes: u64, aggregate_l3: u64) -> Resul
             })
             .collect();
         let x: Vec<f32> = (0..shape.k).map(|_| rng.unit_f32()).collect();
-        let pool_bytes = wb * instances as u64;
 
         let scalar = bench(scalar::gemv, &pool, &x, shape.m, shape.k)?;
         let vector = match bench(simd::gemv, &pool, &x, shape.m, shape.k) {
@@ -239,10 +270,10 @@ fn assemble(baseline: Baseline, baseline_bytes: u64, aggregate_l3: u64) -> Resul
             x_bytes: (shape.k as u64) * 4,
             y_bytes: (shape.m as u64) * 4,
             bytes_read: bytes_read(shape.m, shape.k),
-            instances,
-            pool_bytes,
-            rotation_multiple: pool_bytes as f64 / aggregate_l3 as f64,
-            rotation_applied: pool_bytes >= 2 * aggregate_l3,
+            instances: plan.instances,
+            pool_bytes: plan.pool_bytes,
+            rotation_multiple: plan.rotation_multiple,
+            rotation_applied: plan.rotation_applied,
             scalar,
             vector,
         });

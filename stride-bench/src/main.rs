@@ -6,7 +6,7 @@ use stride::GemvError;
 use stride_bench::cache::{self, CPU_ROOT, L3};
 use stride_bench::env::{self, CPUINFO, Environment, LOADAVG};
 use stride_bench::gemv::{self, ShapeResult, Timing};
-use stride_bench::stream::{self, Baseline};
+use stride_bench::stream::Baseline;
 use stride_bench::{ProbeError, UNSAFE_BLOCKS};
 
 enum RunError {
@@ -53,8 +53,7 @@ fn run() -> Result<(), RunError> {
     report_environment(&environment);
     report_cache(&l3);
 
-    let streaming_bytes = stream::buffer_bytes(l3.aggregate_bytes);
-    let report = gemv::measure(l3.aggregate_bytes, streaming_bytes)?;
+    let report = gemv::measure(&l3)?;
 
     report_baseline(&report.baseline, &l3);
     for shape in &report.shapes {
