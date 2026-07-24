@@ -46,16 +46,13 @@ pub fn bytes_read(m: usize, k: usize) -> u64 {
 /// Copies of the weight buffer to cycle through so consecutive runs do not
 /// reuse resident lines.
 ///
-/// A shape whose single footprint is smaller than aggregate L3 is cache
-/// resident and is left at one copy: inflating it would hide that residency,
-/// which is the thing the rotation warning exists to expose. A larger shape is
-/// given enough copies for the pool to span at least twice aggregate L3.
+/// Every shape rotates, with no size test. A matrix whose single footprint does
+/// not itself exceed the cache is given enough copies that the pool does; a
+/// small matrix simply needs more of them. Sizing is against aggregate L3, not
+/// the per-instance slice, so a chiplet part over-rotates, which is the safe
+/// direction.
 pub fn pool_instances(weight_bytes: u64, aggregate_l3: u64) -> usize {
-    if weight_bytes < aggregate_l3 {
-        1
-    } else {
-        (2 * aggregate_l3).div_ceil(weight_bytes).max(1) as usize
-    }
+    (2 * aggregate_l3).div_ceil(weight_bytes).max(1) as usize
 }
 
 /// Which pool copy run `run` reads.

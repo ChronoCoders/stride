@@ -396,7 +396,7 @@ number, and not carried over from a previous run or a different box.
 Three real Llama 3 8B projection shapes, not invented round numbers. Model
 constants: `hidden_size` 4096, `intermediate_size` 14336, GQA ratio 4.
 
-| shape | M | K | blocks/row | weight bytes | dev box rotation |
+| shape | M | K | blocks/row | weight bytes | single-copy vs dev L3 |
 |---|---|---|---|---|---|
 | `ffn_up` | 14336 | 4096 | 128 | 33,030,144 | 7.875x |
 | `attn_qo` | 4096 | 4096 | 128 | 9,437,184 | 2.25x |
@@ -405,32 +405,62 @@ constants: `hidden_size` 4096, `intermediate_size` 14336, GQA ratio 4.
 `x` is 16,384 bytes for all three since `K` is common. `y` is `4 * M`.
 
 `ffn_up` carries most of the weight footprint and is what sets decode latency,
-so it is the shape that matters most here. `attn_kv` is small and is expected
-to sit in cache.
+so it is the shape that matters most here.
 
-**Reported separately, never averaged.** There is no combined figure, no total,
-no mean across shapes. Three shapes, three sets of numbers. Averaging a
-cache-resident shape with a DRAM-bound one produces a number that describes
-neither.
+**Reported separately, never averaged.** There is no combined figure, no mean
+across shapes. Three shapes, three sets of numbers. `attn_kv` at 2.25 MB per
+call is short enough that its throughput is shaped by hardware prefetching and
+memory latency rather than sustained bandwidth: a different regime with a
+different cause, which averaging into `ffn_up`'s sustained-bandwidth number
+would erase. That is why it is reported on its own, not because it is allowed
+to stay in cache.
 
-`attn_kv` will trip the rotation warning on most machines, and on the
-development box it is 0.5625x, entirely cache resident. That is the expected
-and correct result for a 2.4 MB weight set, not a failure. The warning marks
-which shapes are memory bound and which are not; it does not condemn them. A
-run in which `attn_kv` trips the warning and the other two do not is a clean
-run.
+### Rotation
 
-### Rotation threshold
+Every shape rotates. A shape whose single weight footprint does not by itself
+exceed the cache is given enough copies that the pool does, and consecutive
+runs cycle through the copies, so no run reads lines the previous run left
+resident. This holds for a 2.25 MB matrix exactly as for a 31.5 MB one; the
+small matrix just needs more copies.
 
-**2x.** Below that, a shape is flagged as not memory bound.
+**Copy count, every shape, no size test:**
+
+```
+copies = ceil(2 * aggregate_L3 / weight_bytes)   (minimum 1)
+```
+
+The pool is `copies * weight_bytes`, which is at least twice aggregate L3 by
+construction. Sizing is against **aggregate** L3, not the per-instance slice:
+on a chiplet part a single thread sees only its slice, but sizing to the
+aggregate over-rotates, and over-rotation is the safe direction.
 
 Sequential streaming reads already evict the previous iteration's lines, so 2x
-is sufficient to guarantee the working set does not survive between calls. 4x
-would only allocate a needlessly large pool, which for `ffn_up` is real memory
-spent to prove something 2x already proves.
+is enough to guarantee the working set does not survive between calls. A larger
+multiple would only spend real memory to prove what 2x already proves.
 
-The flag is per shape and is informational: it records which shapes were
-memory bound during the run. It does not invalidate the run.
+`attn_kv` on a 4 MB L3 wants four copies, 9 MB, and streams from DRAM like the
+others. That is correct, not a warning condition. There is no residency case
+and no shape that is "expected to stay in cache"; the earlier framing to that
+effect was the defect this rule replaces.
+
+### Rotation warning
+
+The warning fires only when the pool **still** cannot reach twice aggregate L3
+after rotation. With the copy rule above that cannot happen except under
+memory exhaustion, where the requested pool will not allocate. So in a healthy
+run the warning never fires. If it does fire, the run is not a memory bandwidth
+result, because at least one shape was measured partly from cache.
+
+The warning is not an informational per-shape flag and is not a normal
+outcome. It is a failure signal.
+
+### Pool memory
+
+Each shape's pool is `copies * weight_bytes`. The harness prints that per shape
+and the total across shapes. The measurement box must be checked against the
+total, alongside the `16 * aggregate L3` streaming buffer, before it is rented:
+on a large-L3 part the pools grow with the copy count, and an allocation
+failure discovered on hardware billed by the hour is a self-inflicted cost.
 
 ### Timing
 
@@ -439,14 +469,18 @@ SIMD.
 
 Output, per shape, in this order:
 
-1. bytes read per call, computed from the block count, printed as an absolute
+1. copy count, pool bytes, and the pool multiple against aggregate L3
+2. bytes read per call, computed from the block count, printed as an absolute
    byte count (weight bytes, and `x` and `y` bytes listed separately)
-2. min, median, p99 wall time in microseconds
-3. achieved GB/s, scalar and SIMD
-4. the streaming baseline GB/s from the section above
-5. the total count of `unsafe` blocks in the workspace
+3. min, median, p99 wall time in microseconds
+4. achieved GB/s, scalar and SIMD
 
-Items 4 and 5 are machine-wide and printed once, not repeated per shape.
+Machine-wide, printed once, not repeated per shape:
+
+5. total pool RAM across all shapes
+6. the streaming baseline GB/s from the section above
+7. the total count of `unsafe` blocks in the workspace
+8. the seed
 
 Preceded by the environment banner described under "Measurement box" and the
 cache block described under "L3 detection and rotation".
@@ -486,11 +520,15 @@ A valid measurement run, on the measurement box only:
 - cache sizes were detected from sysfs, not guessed, and both the per-instance
   and aggregate L3 values are in the output with their rotation multiples
 - all three shapes reported separately, with no averaged or combined figure
+- every shape's pool reached twice aggregate L3, so the rotation warning did
+  not fire for any shape
+- required pool RAM per shape and in total was checked against the box before
+  it was rented
 - no platform peak figure appears anywhere in the output or the report
 
-A shape falling below the 2x rotation threshold is not a failure. It is
-recorded as not memory bound and the run stands. `attn_kv` is expected to be
-in that state.
+The rotation warning firing for any shape invalidates the run: it means that
+shape was measured partly from cache. It is a failure signal, not an expected
+per-shape state.
 
 Fail is any of the above not holding. In particular a bit mismatch is a fail,
 not a tolerance to widen; and a number produced on the development box is not

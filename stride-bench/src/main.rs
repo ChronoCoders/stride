@@ -61,8 +61,10 @@ fn run() -> Result<(), RunError> {
         report_shape(shape, &l3);
     }
 
+    let total_pool: u64 = report.shapes.iter().map(|s| s.pool_bytes).sum();
     println!();
     println!("run");
+    println!("  total pool RAM    {total_pool} bytes");
     println!("  unsafe blocks     {UNSAFE_BLOCKS}");
     println!("  seed              {:#018x}", report.seed);
     Ok(())
@@ -138,13 +140,11 @@ fn report_shape(shape: &ShapeResult, l3: &L3) {
     );
     println!("  rotation copies   {}", shape.instances);
     println!("  pool bytes        {}", shape.pool_bytes);
-    println!("  rotation          {:.4}x aggregate l3", shape.rotation_multiple);
-    if shape.rotation_applied {
-        println!("  rotation applied  yes");
-    } else {
-        println!("  rotation applied  no");
-        println!("  WARNING: pool below 2x aggregate l3, this shape is cache resident");
-        println!("           its GB/s is cache bandwidth, not memory bandwidth");
+    println!("  pool multiple     {:.4}x aggregate l3", shape.rotation_multiple);
+    if !shape.rotation_applied {
+        println!("  WARNING: pool below 2x aggregate l3 even after rotation");
+        println!("           this shape was measured partly from cache; the run is");
+        println!("           not a memory bandwidth result");
     }
     println!("  bytes read/call   {}", shape.bytes_read);
 

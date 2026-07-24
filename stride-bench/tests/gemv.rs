@@ -41,37 +41,71 @@ fn bytes_read_is_weights_plus_the_input() {
 }
 
 #[test]
-fn resident_shapes_are_not_inflated() {
-    // Below aggregate L3: one copy, left cache resident so the warning can fire.
+fn every_shape_rotates_to_at_least_two_x() {
+    // No size test: copies = ceil(2*L3 / wb), min 1, and the resulting pool is
+    // always at least twice aggregate L3. Checked well below, at, and well above
+    // L3, and at exact multiples where ceil and floor diverge.
     let l3 = 4 * MIB;
-    assert_eq!(pool_instances(weight_bytes(1024, 4096), l3), 1);
-    assert_eq!(pool_instances(2 * MIB, l3), 1);
-    assert_eq!(pool_instances(l3 - 1, l3), 1);
+    let cases = [
+        1u64,
+        MIB,
+        2 * MIB,
+        l3 - 1,
+        l3,
+        l3 + 1,
+        2 * l3 - 1,
+        2 * l3,       // exact multiple: ceil == floor == 1
+        2 * l3 + 1,
+        8 * l3,
+        weight_bytes(1024, 4096), // attn_kv on this L3 wants four
+    ];
+    for wb in cases {
+        let n = pool_instances(wb, l3);
+        assert_eq!(
+            n as u64,
+            (2 * l3).div_ceil(wb).max(1),
+            "wb={wb} l3={l3} copy count off the ceil rule"
+        );
+        assert!(n >= 1, "wb={wb} produced zero copies");
+        assert!(n as u64 * wb >= 2 * l3, "wb={wb} pool under 2x l3");
+    }
 }
 
 #[test]
-fn non_resident_shapes_span_at_least_two_x() {
+fn attn_kv_rotates_rather_than_sitting_resident() {
+    // The defect this rule replaced left a sub-L3 shape at one copy. It must now
+    // take four on a 4 MiB L3 and its pool must clear 2x.
     let l3 = 4 * MIB;
-    // Single footprint already >= 2x: one copy is enough and self-evicts.
-    for wb in [8 * MIB, 9 * MIB, 33 * MIB] {
-        let n = pool_instances(wb, l3) as u64;
-        assert_eq!(n, 1, "wb={wb} should need one copy");
-        assert!(n * wb >= 2 * l3, "wb={wb} n={n} under 2x");
-    }
-    // Larger than L3 but below 2x: a second copy takes the pool over 2x. Since a
-    // non-resident shape has wb >= L3, the ceiling is at most 2, so this is the
-    // only multi-copy case that arises.
-    for wb in [(4 * MIB) + 1, 5 * MIB, 7 * MIB, (8 * MIB) - 1] {
-        let n = pool_instances(wb, l3);
-        assert_eq!(n, 2, "wb={wb} should need two copies");
-        assert!(n as u64 * wb >= 2 * l3, "wb={wb} n={n} under 2x");
-    }
-    // A big aggregate L3 makes a 33 MiB shape resident, so it is not inflated.
-    assert_eq!(pool_instances(33 * MIB, 64 * MIB), 1);
+    let wb = weight_bytes(1024, 4096);
+    let n = pool_instances(wb, l3);
+    assert_eq!(n, 4);
+    assert!(n as u64 * wb >= 2 * l3);
+}
 
-    // Exactly aggregate L3 does not fit with room to spare, so it is not treated
-    // as resident: it takes the two-copy path. This pins < against <=.
+#[test]
+fn exact_multiple_of_twice_l3_takes_one_copy() {
+    // Where wb divides 2*L3 exactly, ceil must not round up to an extra copy.
+    let l3 = 4 * MIB;
+    assert_eq!(pool_instances(2 * l3, l3), 1);
     assert_eq!(pool_instances(l3, l3), 2);
+    assert_eq!(pool_instances(l3 / 2, l3), 4);
+}
+
+#[test]
+fn copy_count_is_never_zero() {
+    // ceil yields zero only for a zero L3, which the floor lifts to one so the
+    // pool is never empty and the rotation modulo never divides by zero.
+    assert_eq!(pool_instances(18, 0), 1);
+    assert_eq!(pool_instances(weight_bytes(14336, 4096), 0), 1);
+}
+
+#[test]
+fn sizing_uses_aggregate_not_a_smaller_slice() {
+    // A larger aggregate must not produce fewer copies than a smaller one for
+    // the same shape; swapping aggregate for a per-instance slice would.
+    let wb = 8 * MIB;
+    assert!(pool_instances(wb, 32 * MIB) >= pool_instances(wb, 4 * MIB));
+    assert_eq!(pool_instances(wb, 32 * MIB), 8);
 }
 
 #[test]
