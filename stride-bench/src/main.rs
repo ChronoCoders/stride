@@ -75,7 +75,8 @@ fn report_baseline(baseline: &Baseline, l3: &L3) {
     println!("streaming read baseline");
     println!("  buffer            {} bytes", baseline.buffer_bytes);
     println!("  rotation          {rotation:.2}x aggregate l3");
-    println!("  passes            {}", baseline.times.len());
+    println!("  warmup passes     {}", baseline.warmups);
+    println!("  timed passes      {}", baseline.times.len());
     println!(
         "  best              {:>9} us    {:>7.3} GB/s",
         baseline.best().as_micros(),

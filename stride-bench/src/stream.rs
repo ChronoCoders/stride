@@ -10,6 +10,10 @@ pub const MIN_BUFFER_BYTES: u64 = 256 << 20;
 /// Multiple of aggregate L3 the streaming buffer must reach.
 pub const L3_MULTIPLE: u64 = 16;
 
+/// Untimed passes before the timed ones, so the first timed pass is not
+/// charged for faulting the buffer in.
+pub const WARMUP_PASSES: usize = 1;
+
 /// Streaming buffer size for a machine whose aggregate L3 is `aggregate_l3`.
 pub fn buffer_bytes(aggregate_l3: u64) -> u64 {
     MIN_BUFFER_BYTES.max(aggregate_l3.saturating_mul(L3_MULTIPLE))
@@ -23,6 +27,8 @@ pub fn buffer_bytes(aggregate_l3: u64) -> u64 {
 pub struct Baseline {
     /// Bytes actually allocated and read, after rounding to whole elements.
     pub buffer_bytes: u64,
+    /// Untimed passes actually performed before timing started.
+    pub warmups: usize,
     /// Every timed pass, ascending. Never empty.
     pub times: Vec<Duration>,
 }
@@ -50,7 +56,15 @@ impl Baseline {
 pub fn baseline(buffer_bytes: u64, passes: usize) -> Baseline {
     let mut buf = vec![0u64; (buffer_bytes / 8) as usize];
     fill(&mut buf);
-    black_box(read_pass(&buf));
+
+    // Counted from the reads themselves so the field cannot report a warmup
+    // that did not run.
+    let warmups = (0..WARMUP_PASSES)
+        .map(|_| {
+            black_box(read_pass(&buf));
+            1
+        })
+        .sum();
 
     // Seeded with one timing so the vector is never empty and the indexing
     // below cannot go out of range.
@@ -61,6 +75,7 @@ pub fn baseline(buffer_bytes: u64, passes: usize) -> Baseline {
     times.sort();
     Baseline {
         buffer_bytes: buf.len() as u64 * 8,
+        warmups,
         times,
     }
 }

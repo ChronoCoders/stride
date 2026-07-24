@@ -4,7 +4,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use stride_bench::stream::{
-    Baseline, L3_MULTIPLE, MIN_BUFFER_BYTES, baseline, buffer_bytes, fill, read_pass,
+    Baseline, L3_MULTIPLE, MIN_BUFFER_BYTES, WARMUP_PASSES, baseline, buffer_bytes, fill,
+    read_pass,
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -86,6 +87,16 @@ fn baseline_reads_the_whole_buffer_and_times_every_pass() {
 }
 
 #[test]
+fn baseline_warms_up_before_timing() {
+    // The count is asserted, not any duration: removing the warmup pass drops
+    // this to zero and fails here without comparing timings on a shared box.
+    const { assert!(WARMUP_PASSES >= 1) };
+    let result = baseline(4 * MIB, 3);
+    assert_eq!(result.warmups, WARMUP_PASSES);
+    assert!(result.warmups >= 1, "no warmup pass ran before timing");
+}
+
+#[test]
 fn baseline_always_times_at_least_one_pass() {
     let result = baseline(MIB, 0);
     assert_eq!(result.times.len(), 1);
@@ -105,6 +116,7 @@ fn baseline_reports_the_bytes_it_actually_read() {
 fn best_and_median_pick_the_stated_samples() {
     let sample = |micros: &[u64]| Baseline {
         buffer_bytes: 1,
+        warmups: 1,
         times: micros.iter().map(|us| Duration::from_micros(*us)).collect(),
     };
     assert_eq!(sample(&[7]).best(), Duration::from_micros(7));
@@ -124,12 +136,14 @@ fn best_and_median_pick_the_stated_samples() {
 fn gbps_is_decimal_not_binary() {
     let one_gb_in_one_second = Baseline {
         buffer_bytes: 1_000_000_000,
+        warmups: 1,
         times: vec![Duration::from_secs(1)],
     };
     assert_eq!(one_gb_in_one_second.gbps(Duration::from_secs(1)), 1.0);
 
     let half = Baseline {
         buffer_bytes: 500_000_000,
+        warmups: 1,
         times: vec![Duration::from_millis(250)],
     };
     assert_eq!(half.gbps(Duration::from_millis(250)), 2.0);
