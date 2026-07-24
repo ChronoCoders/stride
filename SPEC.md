@@ -338,6 +338,32 @@ about the kernel under test. Infinity and NaN decoding is covered instead by
 explicit bit patterns compared against explicit expected values, where the
 payload is stated rather than generated.
 
+## Mutation testing, and the harness that does it
+
+Tests are checked by mutating the source and confirming the suite goes red. A
+green suite proves nothing on its own; it has to be shown capable of failing.
+
+**The mutation harness is itself an instrument and is under the same rule.**
+Its output is not trusted until its reporting has been sanity checked against
+a mutation whose outcome is known in advance. This is not a formality. The
+first harness written for unit 3 reported survivors for mutations that had
+merely failed to compile, and its replacement reported real catches as build
+failures because it matched cargo's `error: test failed` line. Five results in
+one sweep were noise, and it was caught by disbelieving an implausible result,
+not by a test.
+
+Both failure directions are dangerous, and they are dangerous in opposite ways:
+
+- A **false SURVIVED** reads as a hole in the tests. The cost is work spent
+  writing a test for a case that was already covered.
+- A **false BUILDFAIL**, or a false catch, hides a real hole. The cost is a
+  gap that stays open while the report says it is closed.
+
+The second is the one that matters, and it is the quiet one. So before any
+sweep is believed, the harness must distinguish, on known inputs: a mutation
+the tests catch, a mutation the tests miss, and a mutation the compiler
+rejects. A sweep whose harness has not been checked that way is not evidence.
+
 ## Streaming read baseline
 
 The measured ceiling for the machine the run happens on. Not a spec-sheet
@@ -346,6 +372,15 @@ number, and not carried over from a previous run or a different box.
 - Buffer size is `max(256 MiB, 16 * aggregate L3)`, computed at runtime from
   the detected value, heap allocated and touched once before timing. The size
   and its rotation multiple are printed.
+
+> **The buffer scales with reported L3, so it must be checked before the box is
+> rented.** The 16x multiple is applied to the aggregate, and on a large server
+> part the aggregate runs to hundreds of MiB: a 256 MiB aggregate asks for a
+> 4 GiB buffer, a 384 MiB aggregate for 6 GiB. Confirm the candidate machine's
+> RAM against `16 * aggregate L3` before ordering it. Discovering an allocation
+> failure on hardware billed by the hour is a self-inflicted cost, and the
+> harness cannot rescue it: shrinking the buffer to fit would silently drop the
+> rotation multiple and measure cache.
 - Read sequentially, single thread, accumulating into a sum that is consumed
   afterwards so nothing is optimized out.
 - Warmup pass, then timed passes; report GB/s from the best pass, and also
