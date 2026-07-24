@@ -1,0 +1,13 @@
+[package]
+name = "stride-bench"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[lib]
+name = "stride_bench"
+path = "src/lib.rs"
+
+[[bin]]
+name = "stride-bench"
+path = "src/main.rs"
