@@ -208,6 +208,24 @@ fn f16_matches_independent_decode_over_every_pattern() {
 }
 
 #[test]
+fn random_scale_corpora_are_finite() {
+    let mut rng = Rng(SEED);
+    for _ in 0..200_000 {
+        let bits = rng.finite_f16();
+        assert!(
+            f16_to_f32(bits).is_finite(),
+            "finite_f16 emitted {bits:#06x}"
+        );
+        let bits = rng.modest_f16();
+        let scale = f16_to_f32(bits);
+        assert!(
+            scale.is_finite() && scale.abs() <= 2.0,
+            "modest_f16 emitted {bits:#06x} = {scale}"
+        );
+    }
+}
+
+#[test]
 fn reduction_tree_matches_the_spec() {
     let mut rng = Rng(SEED);
     for _ in 0..50_000 {
