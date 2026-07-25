@@ -7,12 +7,14 @@ use std::fmt;
 
 pub mod embed;
 pub mod rmsnorm;
+pub mod rope;
 
 pub use embed::Embedding;
 pub use rmsnorm::{rms_norm, rms_norm_rows, rms_scale};
+pub use rope::Rope;
 
 /// Why a forward-pass operation was rejected.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum ForwardError {
     /// The embedding tensor did not have two dimensions.
     EmbeddingRank { rank: usize },
@@ -32,6 +34,12 @@ pub enum ForwardError {
     WeightLen { expected: usize, actual: usize },
     /// The input is not a whole number of rows of `dim`.
     RaggedRows { len: usize, dim: usize },
+    /// The rotary dimension count is zero or odd.
+    RopeDims { n_dims: usize },
+    /// The rotary base is not a positive finite number.
+    RopeFreqBase { freq_base: f32 },
+    /// A head is narrower than the rotary dimension count.
+    RopeHeadDim { head_dim: usize, n_dims: usize },
 }
 
 impl fmt::Display for ForwardError {
@@ -61,6 +69,15 @@ impl fmt::Display for ForwardError {
             }
             Self::RaggedRows { len, dim } => {
                 write!(f, "input of {len} values is not a whole number of {dim}-wide rows")
+            }
+            Self::RopeDims { n_dims } => {
+                write!(f, "rotary dimension count {n_dims} must be even and non-zero")
+            }
+            Self::RopeFreqBase { freq_base } => {
+                write!(f, "rotary base {freq_base} must be positive and finite")
+            }
+            Self::RopeHeadDim { head_dim, n_dims } => {
+                write!(f, "head width {head_dim} is narrower than the rotary count {n_dims}")
             }
         }
     }
