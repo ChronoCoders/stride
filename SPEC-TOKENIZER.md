@@ -184,3 +184,23 @@ clean `cargo build`, `cargo test`, and `clippy --all-targets` under
 code. Mutation testing covers the merge-rank comparison, the regex split, the
 byte-level map, and the special-token handling, harness sanity-checked first,
 survivors justified structurally.
+
+### Known item: the `alt6` mutation is caught as a hang
+
+Mutating the `\s+(?!\S)` lookahead from `nw > 1` to `nw > 0` is detected, but
+by timeout rather than by an assertion. With that mutation a lone space before
+a non-letter produces a zero-length range and advances the cursor by zero, so
+`split` never terminates and the test harness hangs instead of failing.
+
+A timeout is a legitimate detection: the mutant does not survive. It is a
+weaker signal than an assertion, though, for reasons worth naming. A hang gives
+no message pointing at the defect, it costs the full timeout instead of
+milliseconds, and it is indistinguishable from an unrelated stall on a loaded
+machine. It also depends on the runner having a timeout at all.
+
+A future revision should assert cursor advancement directly, so the loop
+proves it makes progress rather than demonstrating it by finishing. The natural
+form is a check that each iteration moves `pos` forward, which converts the
+hang into a named failure at the point of the defect.
+
+No code change accompanies this note.
