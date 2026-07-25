@@ -6,7 +6,7 @@ use std::path::Path;
 use stride::q4_0::{BLOCK_BYTES, QK};
 
 use crate::mmap::Mmap;
-use crate::{FILE_TYPE_Q4_0, GGML_TYPE_Q4_0, GgufError};
+use crate::{FILE_TYPE_Q4_0, GGML_TYPE_F32, GGML_TYPE_Q4_0, GgufError};
 
 const MAGIC: u32 = 0x4655_4747; // "GGUF" little-endian
 const VERSION: u32 = 3;
@@ -98,6 +98,7 @@ impl<'a> Cursor<'a> {
 /// and arrays are recorded as spans into the mapped buffer and read on demand.
 enum MetaValue {
     U32(u32),
+    F32(f32),
     Str { at: usize, len: usize },
     StrArray { count: usize, at: usize },
     I32Array { count: usize, at: usize },
@@ -107,6 +108,7 @@ enum MetaValue {
 fn kind_tag(v: &MetaValue) -> u32 {
     match v {
         MetaValue::U32(_) => 4,
+        MetaValue::F32(_) => 6,
         MetaValue::Str { .. } => 8,
         MetaValue::StrArray { .. } | MetaValue::I32Array { .. } => 9,
         MetaValue::Other => 0,
@@ -237,6 +239,14 @@ impl Gguf {
         }
     }
 
+    /// An `f32` metadata value, or `None` if absent or another type.
+    pub fn meta_f32(&self, key: &str) -> Option<f32> {
+        match self.meta.get(key) {
+            Some(MetaValue::F32(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
     /// A string metadata value.
     pub fn meta_str(&self, key: &'static str) -> Result<&str, GgufError> {
         map_str(&self.meta, self.map.bytes(), key)
@@ -301,6 +311,39 @@ impl Gguf {
             dims: info.dims.clone(),
             blocks: &self.map.bytes()[start..end],
         })
+    }
+
+    /// Reads an f32 tensor by ggml name, decoding from little-endian bytes.
+    ///
+    /// Decoded elementwise rather than cast, because a tensor's data offset
+    /// carries no alignment guarantee for f32.
+    pub fn f32_tensor(&self, name: &str) -> Result<(Vec<u64>, Vec<f32>), GgufError> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| GgufError::MissingTensor { name: name.to_owned() })?;
+        if info.ggml_type != GGML_TYPE_F32 {
+            return Err(GgufError::TensorType {
+                name: name.to_owned(),
+                ggml_type: info.ggml_type,
+            });
+        }
+        let elements: u64 = info.dims.iter().product();
+        let byte_len = elements as usize * 4;
+        let start = self.data_offset + info.offset as usize;
+        let end = start
+            .checked_add(byte_len)
+            .filter(|&e| e <= self.map.bytes().len())
+            .ok_or_else(|| GgufError::TensorRange {
+                name: name.to_owned(),
+                end: start.saturating_add(byte_len),
+                have: self.map.bytes().len(),
+            })?;
+        let values = self.map.bytes()[start..end]
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .collect();
+        Ok((info.dims.clone(), values))
     }
 
     /// Tensor names present, sorted.
@@ -375,6 +418,7 @@ fn read_metadata(c: &mut Cursor, count: u64) -> Result<MetaMap, GgufError> {
 fn capture_value(c: &mut Cursor, tag: u32) -> Result<MetaValue, GgufError> {
     Ok(match tag {
         4 => MetaValue::U32(c.u32()?),
+        6 => MetaValue::F32(f32::from_bits(c.u32()?)),
         8 => {
             let (at, len) = c.str_span()?;
             MetaValue::Str { at, len }
@@ -403,7 +447,7 @@ fn capture_value(c: &mut Cursor, tag: u32) -> Result<MetaValue, GgufError> {
             c.take(2)?;
             MetaValue::Other
         }
-        5 | 6 => {
+        5 => {
             c.take(4)?;
             MetaValue::Other
         }

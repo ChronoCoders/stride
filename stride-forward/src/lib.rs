@@ -6,8 +6,10 @@
 use std::fmt;
 
 pub mod embed;
+pub mod rmsnorm;
 
 pub use embed::Embedding;
+pub use rmsnorm::{rms_norm, rms_norm_rows, rms_scale};
 
 /// Why a forward-pass operation was rejected.
 #[derive(Debug, PartialEq, Eq)]
@@ -24,6 +26,12 @@ pub enum ForwardError {
     RowOutOfRange { id: u32, offset: usize },
     /// The destination slice is not the expected length.
     OutputLen { expected: usize, actual: usize },
+    /// A norm was asked for over a zero-width row.
+    EmptyRow,
+    /// The norm weight length does not match the row width.
+    WeightLen { expected: usize, actual: usize },
+    /// The input is not a whole number of rows of `dim`.
+    RaggedRows { len: usize, dim: usize },
 }
 
 impl fmt::Display for ForwardError {
@@ -46,6 +54,13 @@ impl fmt::Display for ForwardError {
             }
             Self::OutputLen { expected, actual } => {
                 write!(f, "output must hold {expected} values, got {actual}")
+            }
+            Self::EmptyRow => write!(f, "cannot normalize a zero-width row"),
+            Self::WeightLen { expected, actual } => {
+                write!(f, "norm weight must hold {expected} values, got {actual}")
+            }
+            Self::RaggedRows { len, dim } => {
+                write!(f, "input of {len} values is not a whole number of {dim}-wide rows")
             }
         }
     }
