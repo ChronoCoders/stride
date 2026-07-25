@@ -546,6 +546,29 @@ bounds are checked in safe code immediately before the block. Every block
 carries a `// SAFETY:` comment naming the invariant it relies on. The total
 count is printed at the end of the benchmark run.
 
+### Known item: `wrapping_add` for pointer arithmetic
+
+`simd.rs` advances block and group pointers with `wrapping_add` rather than
+`add`. This is correct as written, because `validate` establishes every bound
+before the kernel is entered, but the choice is worth recording rather than
+leaving to be rediscovered.
+
+`wrapping_add` wraps silently. It cannot produce a diagnostic, so if `validate`
+ever regresses, or a caller reaches the kernel by some future path that skips
+it, the arithmetic quietly computes a wrong address instead of trapping. The
+safety argument therefore rests entirely on a check made somewhere else, and
+nothing local to the kernel would notice if that check went away.
+
+A future revision should replace it with `add` plus a bounds check **hoisted
+out of the hot loop**, or with `debug_assert` on the derived pointers. What it
+must not do is assert per element: this kernel is memory bound and a
+per-element branch in the innermost loop would change the thing the benchmark
+measures. The point of recording this is that the fix has a right and a wrong
+shape, and the wrong shape is the tempting one.
+
+No code change accompanies this note. The kernel is unchanged and the
+bit-identity gate is untouched.
+
 ## Build order
 
 Units land one at a time, each implemented, tested, and committed on its own,
