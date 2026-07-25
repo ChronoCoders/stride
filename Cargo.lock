@@ -10,6 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "stride-forward"
+version = "0.1.0"
+dependencies = [
+ "stride-gguf",
+ "stride-kernels",
+]
+
+[[package]]
 name = "stride-gguf"
 version = "0.1.0"
 dependencies = [

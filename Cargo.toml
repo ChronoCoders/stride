@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["stride-bench", "stride-gguf", "stride-kernels", "stride-tokenizer"]
+members = ["stride-bench", "stride-forward", "stride-gguf", "stride-kernels", "stride-tokenizer"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,14 @@
+[package]
+name = "stride-forward"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+stride-gguf = { path = "../stride-gguf" }
+stride-kernels = { path = "../stride-kernels" }
+
+[lib]
+name = "stride_forward"
+path = "src/lib.rs"
