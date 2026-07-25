@@ -202,6 +202,25 @@ pub fn plan_shape(weight_bytes: u64, l3: &L3) -> ShapePlan {
     }
 }
 
+/// Builds one shape's rotation pool and input vector from a seed, so a caller
+/// can bench several kernels on identical data. The main harness threads a
+/// single RNG across shapes and does not use this; it exists for the FMA
+/// comparison, where scalar, vector, and FMA must see the same weights.
+pub fn shape_inputs(shape: &Shape, l3: &L3, seed: u64) -> (Vec<Vec<u8>>, Vec<f32>, ShapePlan) {
+    let wb = weight_bytes(shape.m, shape.k);
+    let plan = plan_shape(wb, l3);
+    let mut rng = Rng(seed);
+    let pool = (0..plan.instances)
+        .map(|_| {
+            let mut buf = vec![0u8; wb as usize];
+            fill_weights(&mut buf, &mut rng);
+            buf
+        })
+        .collect();
+    let x = (0..shape.k).map(|_| rng.unit_f32()).collect();
+    (pool, x, plan)
+}
+
 /// One shape's full measurement.
 pub struct ShapeResult {
     pub name: &'static str,

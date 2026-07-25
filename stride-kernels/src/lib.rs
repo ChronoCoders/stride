@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+pub mod fma;
 pub mod q4_0;
 pub mod scalar;
 pub mod simd;
