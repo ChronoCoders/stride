@@ -5,4 +5,8 @@ members = ["stride-bench", "stride-gguf", "stride-kernels", "stride-tokenizer"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+# Verified, not assumed: 1.88 builds the workspace and 1.87 fails on
+# `slice_as_chunks` (E0658). Let-chains in `if let ... &&` bind at 1.88 too;
+# edition 2024 alone would need only 1.85.
+rust-version = "1.88"
 authors = ["ChronoCoders <altug@bytus.io>"]
