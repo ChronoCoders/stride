@@ -9,8 +9,24 @@ use std::path::{Path, PathBuf};
 
 use stride_bench::UNSAFE_BLOCKS;
 
-/// The crate SPEC.md confines `unsafe` to.
+/// Where the specs confine `unsafe`: the kernel crate, and the GGUF reader's
+/// mmap module (SPEC-GGUF.md). A path is allowed to contain `unsafe` if it lies
+/// under `stride-kernels` or is exactly the mmap module.
 const UNSAFE_CRATE: &str = "stride-kernels";
+const UNSAFE_MMAP: [&str; 3] = ["stride-gguf", "src", "mmap.rs"];
+
+fn is_confined(path: &Path) -> bool {
+    if path.components().any(|c| c.as_os_str() == UNSAFE_CRATE) {
+        return true;
+    }
+    let tail: Vec<_> = path
+        .components()
+        .rev()
+        .take(3)
+        .map(|c| c.as_os_str().to_owned())
+        .collect();
+    tail.iter().rev().eq(UNSAFE_MMAP.iter())
+}
 
 /// Every syntactic form that introduces unsafety, so that prose mentioning the
 /// word is not mistaken for a use of it.
@@ -51,7 +67,7 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 fn all_sources() -> Vec<PathBuf> {
     let root = workspace();
     let mut out = Vec::new();
-    for krate in [UNSAFE_CRATE, "stride-bench"] {
+    for krate in [UNSAFE_CRATE, "stride-bench", "stride-gguf"] {
         sources(&root.join(krate).join("src"), &mut out);
     }
     out.sort();
@@ -75,13 +91,13 @@ fn the_printed_count_matches_the_sources() {
 fn unsafe_appears_only_where_spec_confines_it() {
     for path in all_sources() {
         let text = fs::read_to_string(&path).unwrap();
-        if path.components().any(|c| c.as_os_str() == UNSAFE_CRATE) {
+        if is_confined(&path) {
             continue;
         }
         let uses = unsafe_uses(&text);
         assert!(
             uses.is_empty(),
-            "{} is outside {UNSAFE_CRATE} and uses {uses:?}",
+            "{} is outside the confined modules and uses {uses:?}",
             path.display()
         );
     }

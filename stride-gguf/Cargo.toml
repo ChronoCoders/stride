@@ -1,0 +1,12 @@
+[package]
+name = "stride-gguf"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+stride-kernels = { path = "../stride-kernels" }
+
+[lib]
+name = "stride_gguf"
+path = "src/lib.rs"
