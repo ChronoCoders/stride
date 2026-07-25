@@ -22,7 +22,16 @@ fn shared() -> &'static Tokenizer {
     TOKENIZER.get_or_init(|| {
         let path = match std::env::var("STRIDE_GGUF") {
             Ok(p) => p,
-            Err(_) => panic!("STRIDE_GGUF is not set; the tokenizer gate test cannot run"),
+            Err(_) => panic!(
+                "STRIDE_GGUF is not set.\n\
+                 \n\
+                 This gate checks the tokenizer against the real Llama 3 vocabulary and is\n\
+                 mandatory: it is the only test that proves byte-exact agreement with the\n\
+                 reference tokenizer. Its absence is a failure, never a skip, because a run\n\
+                 that quietly omits it looks identical to one that passed it.\n\
+                 \n\
+                 Set STRIDE_GGUF to the path of Meta-Llama-3-8B-Instruct-Q4_0.gguf and re-run."
+            ),
         };
         let gguf = Gguf::open(Path::new(&path)).expect("open the real gguf");
         Tokenizer::load(&gguf).expect("load the tokenizer from gguf")

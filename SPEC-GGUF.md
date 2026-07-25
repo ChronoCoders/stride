@@ -16,10 +16,20 @@ K-quant. The kernels read ggml q4_0 blocks and only that; a K-quant file is a
 rejected input, not something to convert.
 
 The file is located at runtime from the `STRIDE_GGUF` environment variable. The
-reader never hardcodes a path and never searches for the file. The real-file
-test reads the same variable and, if it is unset, skips loudly (a printed
-warning, not a pass), the way the AVX2 cross-check skips when the feature is
-absent.
+reader never hardcodes a path and never searches for the file.
+
+**The real-file test is mandatory, and an unset `STRIDE_GGUF` is a failure, not
+a skip.** The test reads the same variable and fails with a message naming
+`STRIDE_GGUF` as the missing requirement.
+
+This differs deliberately from the AVX2 cross-check, which does skip when the
+feature is absent, and the difference is not an inconsistency. A CPU without
+AVX2 cannot run that kernel at all, so the skip records a fact about the
+hardware. A missing environment variable records nothing except that someone
+forgot to set it. Skipping there would mean anyone who forgets sees a green run
+and never learns the real-file gate did not execute, which is the failure mode
+this project exists to avoid: a run that omits its only real check looks
+identical to one that passed it.
 
 ## Crate
 
@@ -192,7 +202,7 @@ its blocks, dequantize them through the reader, and compare against an
 independent slow expansion written in the test, bit for bit with `to_bits()`,
 the way unit 1 verified dequant. A synthetic-weights pass does not close this
 unit; the point is that real file bytes decode correctly. This test reads
-`STRIDE_GGUF` and skips loudly if unset.
+`STRIDE_GGUF` and fails, naming the variable, if it is unset.
 
 Parser and mapping tests run against crafted in-memory GGUF byte streams built
 by the test, covering the malformed cases above and a well-formed small file
@@ -207,9 +217,9 @@ survivors are reported; survivors are justified structurally.
 
 ## Pass / fail
 
-Pass requires: the real-file dequant test passes against the actual file (or is
-explicitly skipped with the file absent, which is not a pass and is stated as
-such); every malformed case is rejected with its named error; parser and mapping
+Pass requires: the real-file dequant test passes against the actual file, with
+an unset `STRIDE_GGUF` counting as a failure rather than an absence; every
+malformed case is rejected with its named error; parser and mapping
 tests pass; `cargo build`, `cargo test`, and `clippy --all-targets` are clean
 under `-D warnings`; `unsafe` appears only in the mmap module with a `// SAFETY:`
 on every block; the printed unsafe count matches the sources; no `unwrap` or

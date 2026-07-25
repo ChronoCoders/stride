@@ -500,7 +500,17 @@ fn independent_locate(bytes: &[u8], want: &str) -> (Vec<u64>, u32, usize, usize)
 fn decodes_a_real_tensor_from_the_target_file() {
     let path = match std::env::var("STRIDE_GGUF") {
         Ok(p) => p,
-        Err(_) => panic!("STRIDE_GGUF is not set; the defining real-file test cannot run"),
+        Err(_) => panic!(
+            "STRIDE_GGUF is not set.\n\
+             \n\
+             This test decodes a tensor from the real model file and is mandatory: the\n\
+             synthetic files exercise the parser, but only real bytes prove the reader\n\
+             and the kernel agree on the q4_0 layout. Its absence is a failure, never a\n\
+             skip, because a run that quietly omits it looks identical to one that\n\
+             passed it.\n\
+             \n\
+             Set STRIDE_GGUF to the path of Meta-Llama-3-8B-Instruct-Q4_0.gguf and re-run."
+        ),
     };
     let raw = fs::read(&path).expect("read STRIDE_GGUF file");
     let g = Gguf::open(Path::new(&path)).expect("open real gguf");
