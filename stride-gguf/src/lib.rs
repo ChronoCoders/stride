@@ -10,7 +10,7 @@ use std::path::PathBuf;
 mod mmap;
 mod reader;
 
-pub use reader::{Gguf, LlamaDims, QTensor};
+pub use reader::{Gguf, I32Array, LlamaDims, QTensor, StrArray};
 
 /// ggml tensor type tags this reader distinguishes.
 pub const GGML_TYPE_F32: u32 = 0;

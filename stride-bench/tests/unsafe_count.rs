@@ -67,7 +67,7 @@ fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
 fn all_sources() -> Vec<PathBuf> {
     let root = workspace();
     let mut out = Vec::new();
-    for krate in [UNSAFE_CRATE, "stride-bench", "stride-gguf"] {
+    for krate in [UNSAFE_CRATE, "stride-bench", "stride-gguf", "stride-tokenizer"] {
         sources(&root.join(krate).join("src"), &mut out);
     }
     out.sort();

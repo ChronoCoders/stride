@@ -1,0 +1,12 @@
+[package]
+name = "stride-tokenizer"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[dependencies]
+stride-gguf = { path = "../stride-gguf" }
+
+[lib]
+name = "stride_tokenizer"
+path = "src/lib.rs"

@@ -59,6 +59,16 @@ impl<'a> Cursor<'a> {
         String::from_utf8(bytes.to_vec()).map_err(|_| GgufError::BadUtf8 { field })
     }
 
+    /// A GGUF string returned as `(content offset, byte length)` into the
+    /// buffer, so large strings and string arrays are recorded rather than
+    /// copied.
+    fn str_span(&mut self) -> Result<(usize, usize), GgufError> {
+        let len = self.u64()? as usize;
+        let at = self.pos;
+        self.take(len)?;
+        Ok((at, len))
+    }
+
     /// Advances past a metadata value of the given type tag without decoding it,
     /// so unconsumed keys cost only their length.
     fn skip_value(&mut self, tag: u32) -> Result<(), GgufError> {
@@ -84,18 +94,78 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// Metadata scalars this reader keeps, captured during the metadata walk.
-#[derive(Default)]
-struct Meta {
-    architecture: Option<String>,
-    file_type: Option<u32>,
-    alignment: Option<u32>,
-    block_count: Option<u32>,
-    embedding_length: Option<u32>,
-    feed_forward_length: Option<u32>,
-    head_count: Option<u32>,
-    head_count_kv: Option<u32>,
-    context_length: Option<u32>,
+/// A metadata value captured during the walk. Scalars are materialized; strings
+/// and arrays are recorded as spans into the mapped buffer and read on demand.
+enum MetaValue {
+    U32(u32),
+    Str { at: usize, len: usize },
+    StrArray { count: usize, at: usize },
+    I32Array { count: usize, at: usize },
+    Other,
+}
+
+fn kind_tag(v: &MetaValue) -> u32 {
+    match v {
+        MetaValue::U32(_) => 4,
+        MetaValue::Str { .. } => 8,
+        MetaValue::StrArray { .. } | MetaValue::I32Array { .. } => 9,
+        MetaValue::Other => 0,
+    }
+}
+
+/// A borrowed view of a `string[]` metadata value.
+pub struct StrArray<'a> {
+    buf: &'a [u8],
+    at: usize,
+    count: usize,
+}
+
+impl<'a> StrArray<'a> {
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    /// Yields each element as `&str`, or a `Truncated`/`BadUtf8` error if a
+    /// length or the bytes run past the mapping.
+    pub fn iter(&self) -> impl Iterator<Item = Result<&'a str, GgufError>> {
+        let mut cur = Cursor {
+            buf: self.buf,
+            pos: self.at,
+        };
+        (0..self.count).map(move |_| {
+            let (at, len) = cur.str_span()?;
+            std::str::from_utf8(&cur.buf[at..at + len]).map_err(|_| GgufError::BadUtf8 {
+                field: "string array element",
+            })
+        })
+    }
+}
+
+/// A borrowed view of an `i32[]` metadata value.
+pub struct I32Array<'a> {
+    buf: &'a [u8],
+    at: usize,
+    count: usize,
+}
+
+impl I32Array<'_> {
+    pub fn len(&self) -> usize {
+        self.count
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    pub fn get(&self, i: usize) -> Option<i32> {
+        let start = self.at.checked_add(i.checked_mul(4)?)?;
+        let bytes = self.buf.get(start..start + 4)?;
+        Some(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    }
 }
 
 /// The Llama 3 8B dimensions the reader surfaces.
@@ -114,11 +184,13 @@ struct TensorInfo {
     offset: u64,
 }
 
-/// A parsed GGUF file. Owns the mapping; tensor accessors borrow from it.
+/// A parsed GGUF file. Owns the mapping; tensor and metadata accessors borrow
+/// from it.
 pub struct Gguf {
     map: Mmap,
     tensors: BTreeMap<String, TensorInfo>,
     data_offset: usize,
+    meta: MetaMap,
     pub architecture: String,
     pub dims: LlamaDims,
 }
@@ -151,9 +223,49 @@ impl Gguf {
             map,
             tensors: parsed.tensors,
             data_offset: parsed.data_offset,
+            meta: parsed.meta,
             architecture: parsed.architecture,
             dims: parsed.dims,
         })
+    }
+
+    /// A `u32` metadata value, or `None` if absent or another type.
+    pub fn meta_u32(&self, key: &str) -> Option<u32> {
+        match self.meta.get(key) {
+            Some(MetaValue::U32(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// A string metadata value.
+    pub fn meta_str(&self, key: &'static str) -> Result<&str, GgufError> {
+        map_str(&self.meta, self.map.bytes(), key)
+    }
+
+    /// A `string[]` metadata value.
+    pub fn str_array(&self, key: &'static str) -> Result<StrArray<'_>, GgufError> {
+        match self.meta.get(key) {
+            Some(MetaValue::StrArray { count, at }) => Ok(StrArray {
+                buf: self.map.bytes(),
+                at: *at,
+                count: *count,
+            }),
+            Some(v) => Err(GgufError::KeyType { key, tag: kind_tag(v) }),
+            None => Err(GgufError::MissingKey { key }),
+        }
+    }
+
+    /// An `i32[]` metadata value.
+    pub fn i32_array(&self, key: &'static str) -> Result<I32Array<'_>, GgufError> {
+        match self.meta.get(key) {
+            Some(MetaValue::I32Array { count, at }) => Ok(I32Array {
+                buf: self.map.bytes(),
+                at: *at,
+                count: *count,
+            }),
+            Some(v) => Err(GgufError::KeyType { key, tag: kind_tag(v) }),
+            None => Err(GgufError::MissingKey { key }),
+        }
     }
 
     /// Returns a tensor's q4_0 blocks by ggml name.
@@ -202,6 +314,7 @@ struct Parsed {
     data_offset: usize,
     architecture: String,
     dims: LlamaDims,
+    meta: MetaMap,
 }
 
 fn parse(buf: &[u8]) -> Result<Parsed, GgufError> {
@@ -219,15 +332,15 @@ fn parse(buf: &[u8]) -> Result<Parsed, GgufError> {
     let metadata_count = c.u64()?;
 
     let meta = read_metadata(&mut c, metadata_count)?;
-    let alignment = meta.alignment.map_or(DEFAULT_ALIGNMENT, u64::from).max(1);
-    let architecture = match &meta.architecture {
-        Some(a) if a == "llama" => a.clone(),
-        Some(a) => return Err(GgufError::Architecture { found: a.clone() }),
-        None => return Err(GgufError::MissingKey { key: "general.architecture" }),
+    let alignment = match meta.get("general.alignment") {
+        Some(MetaValue::U32(v)) => u64::from(*v).max(1),
+        _ => DEFAULT_ALIGNMENT,
     };
-    let file_type = meta.file_type.ok_or(GgufError::MissingKey {
-        key: "general.file_type",
-    })?;
+    let architecture = map_str(&meta, buf, "general.architecture")?.to_owned();
+    if architecture != "llama" {
+        return Err(GgufError::Architecture { found: architecture });
+    }
+    let file_type = map_u32(&meta, "general.file_type")?;
     if file_type != FILE_TYPE_Q4_0 {
         return Err(GgufError::FileType { found: file_type });
     }
@@ -241,52 +354,98 @@ fn parse(buf: &[u8]) -> Result<Parsed, GgufError> {
         data_offset,
         architecture,
         dims,
+        meta,
     })
 }
 
-fn read_metadata(c: &mut Cursor, count: u64) -> Result<Meta, GgufError> {
-    let mut meta = Meta::default();
+type MetaMap = BTreeMap<String, MetaValue>;
+
+fn read_metadata(c: &mut Cursor, count: u64) -> Result<MetaMap, GgufError> {
+    let mut map = BTreeMap::new();
     for _ in 0..count {
         let key = c.string("metadata key")?;
         let tag = c.u32()?;
-        match key.as_str() {
-            "general.architecture" => meta.architecture = Some(read_string_value(c, tag, "general.architecture")?),
-            "general.file_type" => meta.file_type = Some(read_u32_value(c, tag, "general.file_type")?),
-            "general.alignment" => meta.alignment = Some(read_u32_value(c, tag, "general.alignment")?),
-            "llama.block_count" => meta.block_count = Some(read_u32_value(c, tag, "llama.block_count")?),
-            "llama.embedding_length" => meta.embedding_length = Some(read_u32_value(c, tag, "llama.embedding_length")?),
-            "llama.feed_forward_length" => meta.feed_forward_length = Some(read_u32_value(c, tag, "llama.feed_forward_length")?),
-            "llama.attention.head_count" => meta.head_count = Some(read_u32_value(c, tag, "llama.attention.head_count")?),
-            "llama.attention.head_count_kv" => meta.head_count_kv = Some(read_u32_value(c, tag, "llama.attention.head_count_kv")?),
-            "llama.context_length" => meta.context_length = Some(read_u32_value(c, tag, "llama.context_length")?),
-            _ => c.skip_value(tag)?,
+        map.insert(key, capture_value(c, tag)?);
+    }
+    Ok(map)
+}
+
+/// Reads one metadata value, recording strings and arrays as spans and
+/// advancing the cursor past every type, so unconsumed keys still parse.
+fn capture_value(c: &mut Cursor, tag: u32) -> Result<MetaValue, GgufError> {
+    Ok(match tag {
+        4 => MetaValue::U32(c.u32()?),
+        8 => {
+            let (at, len) = c.str_span()?;
+            MetaValue::Str { at, len }
         }
-    }
-    Ok(meta)
+        9 => {
+            let elem = c.u32()?;
+            if elem == 9 {
+                return Err(GgufError::NestedArray);
+            }
+            let count = c.u64()? as usize;
+            let at = c.pos;
+            for _ in 0..count {
+                c.skip_value(elem)?;
+            }
+            match elem {
+                8 => MetaValue::StrArray { count, at },
+                5 => MetaValue::I32Array { count, at },
+                _ => MetaValue::Other,
+            }
+        }
+        0 | 1 | 7 => {
+            c.take(1)?;
+            MetaValue::Other
+        }
+        2 | 3 => {
+            c.take(2)?;
+            MetaValue::Other
+        }
+        5 | 6 => {
+            c.take(4)?;
+            MetaValue::Other
+        }
+        10..=12 => {
+            c.take(8)?;
+            MetaValue::Other
+        }
+        other => return Err(GgufError::BadValueType { tag: other }),
+    })
 }
 
-fn read_u32_value(c: &mut Cursor, tag: u32, key: &'static str) -> Result<u32, GgufError> {
-    if tag != 4 {
-        return Err(GgufError::KeyType { key, tag });
+fn map_u32(map: &MetaMap, key: &'static str) -> Result<u32, GgufError> {
+    match map.get(key) {
+        Some(MetaValue::U32(v)) => Ok(*v),
+        Some(v) => Err(GgufError::KeyType { key, tag: kind_tag(v) }),
+        None => Err(GgufError::MissingKey { key }),
     }
-    c.u32()
 }
 
-fn read_string_value(c: &mut Cursor, tag: u32, key: &'static str) -> Result<String, GgufError> {
-    if tag != 8 {
-        return Err(GgufError::KeyType { key, tag });
+fn map_str<'a>(map: &MetaMap, buf: &'a [u8], key: &'static str) -> Result<&'a str, GgufError> {
+    match map.get(key) {
+        Some(MetaValue::Str { at, len }) => {
+            let bytes = buf.get(*at..*at + *len).ok_or(GgufError::Truncated {
+                offset: *at,
+                need: *len,
+                have: buf.len(),
+            })?;
+            std::str::from_utf8(bytes).map_err(|_| GgufError::BadUtf8 { field: key })
+        }
+        Some(v) => Err(GgufError::KeyType { key, tag: kind_tag(v) }),
+        None => Err(GgufError::MissingKey { key }),
     }
-    c.string(key)
 }
 
-fn require_dims(meta: &Meta) -> Result<LlamaDims, GgufError> {
+fn require_dims(map: &MetaMap) -> Result<LlamaDims, GgufError> {
     Ok(LlamaDims {
-        block_count: meta.block_count.ok_or(GgufError::MissingKey { key: "llama.block_count" })?,
-        embedding_length: meta.embedding_length.ok_or(GgufError::MissingKey { key: "llama.embedding_length" })?,
-        feed_forward_length: meta.feed_forward_length.ok_or(GgufError::MissingKey { key: "llama.feed_forward_length" })?,
-        head_count: meta.head_count.ok_or(GgufError::MissingKey { key: "llama.attention.head_count" })?,
-        head_count_kv: meta.head_count_kv.ok_or(GgufError::MissingKey { key: "llama.attention.head_count_kv" })?,
-        context_length: meta.context_length.ok_or(GgufError::MissingKey { key: "llama.context_length" })?,
+        block_count: map_u32(map, "llama.block_count")?,
+        embedding_length: map_u32(map, "llama.embedding_length")?,
+        feed_forward_length: map_u32(map, "llama.feed_forward_length")?,
+        head_count: map_u32(map, "llama.attention.head_count")?,
+        head_count_kv: map_u32(map, "llama.attention.head_count_kv")?,
+        context_length: map_u32(map, "llama.context_length")?,
     })
 }
 
