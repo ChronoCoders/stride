@@ -7,12 +7,14 @@ use std::fmt;
 
 pub mod attention;
 pub mod embed;
+pub mod ffn;
 pub mod linear;
 pub mod rmsnorm;
 pub mod rope;
 
 pub use attention::{Attention, causal_mask, softmax};
 pub use embed::Embedding;
+pub use ffn::{FeedForward, silu, swiglu};
 pub use linear::{project, project_rows};
 pub use rmsnorm::{rms_norm, rms_norm_rows, rms_scale};
 pub use rope::Rope;
@@ -50,6 +52,8 @@ pub enum ForwardError {
     AttentionLen { what: &'static str, expected: usize, actual: usize },
     /// A projection weight did not have two dimensions.
     ProjectionRank { rank: usize },
+    /// Feed-forward widths are unusable.
+    FfnShape { hidden: usize, intermediate: usize },
     /// The GEMV kernel rejected the call.
     Gemv(stride::GemvError),
 }
@@ -100,6 +104,9 @@ impl fmt::Display for ForwardError {
             }
             Self::ProjectionRank { rank } => {
                 write!(f, "projection weight has rank {rank}, expected 2")
+            }
+            Self::FfnShape { hidden, intermediate } => {
+                write!(f, "feed-forward widths are unusable: {hidden} and {intermediate}")
             }
             Self::Gemv(e) => write!(f, "{e}"),
         }
