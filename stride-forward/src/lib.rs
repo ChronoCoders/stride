@@ -5,11 +5,15 @@
 
 use std::fmt;
 
+pub mod attention;
 pub mod embed;
+pub mod linear;
 pub mod rmsnorm;
 pub mod rope;
 
+pub use attention::{Attention, causal_mask, softmax};
 pub use embed::Embedding;
+pub use linear::{project, project_rows};
 pub use rmsnorm::{rms_norm, rms_norm_rows, rms_scale};
 pub use rope::Rope;
 
@@ -40,6 +44,14 @@ pub enum ForwardError {
     RopeFreqBase { freq_base: f32 },
     /// A head is narrower than the rotary dimension count.
     RopeHeadDim { head_dim: usize, n_dims: usize },
+    /// Attention head counts or head width are unusable.
+    AttentionShape { n_head: usize, n_head_kv: usize, head_dim: usize },
+    /// An attention buffer is not the length its shape implies.
+    AttentionLen { what: &'static str, expected: usize, actual: usize },
+    /// A projection weight did not have two dimensions.
+    ProjectionRank { rank: usize },
+    /// The GEMV kernel rejected the call.
+    Gemv(stride::GemvError),
 }
 
 impl fmt::Display for ForwardError {
@@ -79,6 +91,17 @@ impl fmt::Display for ForwardError {
             Self::RopeHeadDim { head_dim, n_dims } => {
                 write!(f, "head width {head_dim} is narrower than the rotary count {n_dims}")
             }
+            Self::AttentionShape { n_head, n_head_kv, head_dim } => write!(
+                f,
+                "attention shape is unusable: {n_head} heads, {n_head_kv} kv heads, width {head_dim}"
+            ),
+            Self::AttentionLen { what, expected, actual } => {
+                write!(f, "{what} must hold {expected} values, got {actual}")
+            }
+            Self::ProjectionRank { rank } => {
+                write!(f, "projection weight has rank {rank}, expected 2")
+            }
+            Self::Gemv(e) => write!(f, "{e}"),
         }
     }
 }

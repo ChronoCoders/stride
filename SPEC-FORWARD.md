@@ -227,48 +227,161 @@ Therefore: **exact comparison within stride, tolerant comparison against
 llama.cpp.** These are different gates with different purposes and neither
 weakens the other.
 
+### The reference quantizes activations, stride does not
+
+Found while building unit 4, and it governs every tolerance below.
+
+llama.cpp does not compute a q4_0 matmul as an f32 dot against dequantized
+weights. `ggml-cpu.c` registers
+
+```
+[GGML_TYPE_Q4_0] = { .vec_dot = ggml_vec_dot_q4_0_q8_0, .vec_dot_type = GGML_TYPE_Q8_0 }
+```
+
+and the matmul calls `from_float` to convert the f32 activation into q8_0
+before the dot: 32-value blocks, scale `amax/127`, values rounded to int8. So
+the reference computes `q4_0 x q8_0` in integer arithmetic, while stride
+computes an exact f32 dot with dequantized weights.
+
+**The divergence is the reference's quantization, not stride's error.** Stride
+is the more accurate of the two. Keeping the exact f32 path is a deliberate
+choice; the cost is that the gate for any stage containing a q4_0 matmul must
+admit the reference's quantization noise.
+
+This was confirmed rather than assumed. Feeding stride's exact projection an
+activation first round-tripped through q8_0 reduces the disagreement by 32x on
+the attention output projection (relative rms 6.70e-3 to 2.10e-4) and 17x on
+the Q projection (1.09e-3 to 6.46e-5). The residual is the f16 block scale,
+which the check deliberately did not model, plus accumulation order.
+
+### Oracle flags, required for every dump
+
+Dumps must be taken with:
+
+```
+-fa off -ctk f32 -ctv f32
+```
+
+Flash attention fuses the whole of attention into one node, leaving no score or
+softmax tensor to compare against. The default f16 KV cache feeds attention K
+and V rounded to f16, which disagrees with the f32 compute path this document
+specifies by far more than any tolerance here. Both flags affect only the
+attention path, so references frozen for the embedding, the norms, and RoPE
+remain valid.
+
 ### The metric
 
-Per tensor, comparing stride `a` against oracle `b` of length `n`:
+**`rms|a-b| / rms(oracle)`, one metric for every stage.**
 
-- `max_abs = max |a_i - b_i|`
-- `scale = sqrt(mean(b_i^2))`, the oracle tensor's own RMS
-- `rel = max_abs / scale`
+This replaces the earlier `max|a-b| / rms(oracle)`. Both candidates were
+considered and both were rejected for a reason, so the choice is recorded
+rather than left implicit:
 
-Normalizing by the tensor's RMS rather than by each element avoids dividing by
-near-zero elements, which are common (the embedding row for the BOS token is
-almost entirely zero) and would make elementwise relative error meaningless.
+- *Per-element relative with a floor* is dominated by near-zero elements. The
+  embedding row for a BOS token is almost entirely zero, so a relative error
+  there measures the floor and nothing else.
+- *`max|a-b| / rms(oracle)`* cannot be derived. Its value is an order statistic:
+  the largest of many errors, so a bound needs the error distribution's tail,
+  which for q8_0 is heteroscedastic because the quantisation step is set per
+  32-value block by that block's largest element. Measured, the max sits 7 to 9
+  times the rms. Adopting that factor would be fitting the tolerance to the
+  observation, which condition 1 forbids.
+- *`rms|a-b| / rms(oracle)`* is what the derivation below actually produces, is
+  stable in the element count, and does not divide by small numbers.
+
+The usual objection to an rms metric is that one catastrophically wrong element
+disappears into the average. That does not apply here, because the defects this
+step exists to catch are structural: a transposed axis, a shifted head grouping,
+a dropped mask, a wrong pairing. Each corrupts a large fraction of the tensor
+and moves the rms. A single wild element is separately excluded: every
+comparison asserts each element is finite, and the structural properties are
+asserted exactly, not statistically.
+
+### Where the loosened tolerance applies
+
+Only to stages containing a **q4_0 matmul**, because only those meet the
+reference's quantised activation:
+
+| loosened, q4_0 matmul in the path | unchanged, no q4_0 matmul |
+|---|---|
+| Q, K, V projections | embedding lookup (a gather) |
+| attention output projection (`attn_out`) | RMSNorm (elementwise) |
+| FFN gate, up, down | RoPE (elementwise) |
+| final logits | attention scores, softmax, and the V weighting (`kq`, `kq_soft_max`, `kqv_out`), which are f32 by f32 |
+
+The elementwise derivations are unaffected and keep their existing values. The
+attention core keeps its tight tolerance because with an f32 KV cache its
+matmuls carry no quantised operand, which the measurements confirm: `kqv_out`
+agrees to 4.7e-6 while `attn_out`, one q4_0 matmul later, does not.
+
+### Deriving the q4_0 matmul tolerance
+
+From the quantiser, not from the observed gap.
+
+A q8_0 block holds 32 values with scale `d = amax/127`, where `amax` is the
+block's largest magnitude, and rounds each value to the nearest step. Round to
+nearest gives an error uniform on `[-d/2, d/2]`, whose rms is `d/sqrt(12)`.
+
+Relative to the activation's own rms `sigma` within the block:
+
+```
+rms(e)/sigma = (amax/sigma) / (127 * sqrt(12)) = (amax/sigma) / 439.9
+```
+
+Through a dot product this ratio is preserved. The error contributes
+`|w| * sqrt(K) * rms(e)` and the signal `|w| * sqrt(K) * sigma`, so the factor
+`|w| * sqrt(K)` cancels and the **relative rms error of the output is
+independent of K**. That is why a 4096-wide projection and a 14336-wide one
+carry the same bound.
+
+The only free quantity is `amax/sigma`, the block's outlier ratio. For 32
+samples of a Gaussian its expectation is about 2.9. Real activations are
+heavier tailed; measured means are 3.56 for the attention output and 4.42 for
+the attention norm. Bounding it at **6** covers roughly the 99.9th percentile
+for Gaussian blocks and leaves room for outlier-heavy ones:
+
+```
+tolerance = 6 / 439.9 = 1.4e-2
+```
+
+**Bracketing check**, required before adopting the bound. Observed relative rms
+error with exact f32 activations: 6.70e-3 for `attn_out`, 1.09e-3 for the Q
+projection. Both sit below 1.4e-2, so the derived bound brackets the
+observation with roughly a factor of two in hand. Had it not, the difference
+would be something other than q8_0 and the derivation would be wrong.
+
+The observed values sit below the bound partly because trained weights are
+aligned with their activations, so the signal is larger than the
+random-alignment assumption used above. The bound is an upper estimate by
+construction and is not tightened to match, since a tolerance fitted to today's
+measurement stops being a derivation.
 
 ### Per-stage tolerance, derived
 
 f32 machine epsilon is `2^-24`, about `5.96e-8`. For a dot product of length
-`K` with independent rounding, error grows as roughly `sqrt(K) * eps` in
-practice and `K * eps` in the worst case. The tolerances below use the
-statistical growth with headroom, because both implementations round
-independently rather than adversarially.
+`K` with independent rounding, error grows as roughly `sqrt(K) * eps`. All
+values below are on `rms|a-b| / rms(oracle)`.
 
-| stage | K | derivation | tolerance on `rel` |
+| stage | q4_0 matmul | derivation | tolerance |
 |---|---|---|---|
-| embedding lookup | none | a gather and a dequant, no accumulation; both sides decode the same q4_0 bytes with the same block layout | `0` (exact) |
-| RMSNorm | 4096 | sum of 4096 squares, `sqrt(4096) * eps = 3.8e-6`; the division by the norm cancels most common-mode error | `1e-5` |
-| Q/K/V projection | 4096 | one dot of length 4096 per output, `3.8e-6`, plus FMA-versus-separate rounding on every term | `1e-5` |
-| RoPE | none | elementwise; error is inherited from the input plus one `sin`/`cos` pair, which differ by at most a few ulp between libm implementations | `2e-5` |
-| attention scores | 128 | dot of length 128, `sqrt(128) * eps = 6.7e-7`, then a scale by `1/sqrt(128)` | `1e-5` |
-| softmax | 128+ | `exp` amplifies input error by roughly `|x|`; scores are order 1 to 20 after scaling, so a `1e-5` score error becomes at most order `1e-4` before normalization, and normalization removes the common mode | `5e-5` |
-| attention output | T | a convex combination of value vectors, weights summing to 1, so it does not amplify: output error is bounded by the input error plus the probability error | `5e-5` |
-| SwiGLU | 4096 then 14336 | two dots of 4096, an elementwise `silu` whose `exp` is well conditioned for the observed range, then a dot of 14336, `sqrt(14336) * eps = 7.1e-6` | `2e-5` |
-| full layer output | accumulated | the residual adds the layer's error to the running state rather than replacing it | `5e-5` at layer 0, growing per the drift budget below |
-| logits | 4096 | final norm plus a 4096 dot, on top of 32 layers of accumulated drift | governed by the drift budget, not a fixed number |
+| embedding lookup | no | a gather and a dequant, no accumulation; both sides decode the same bytes | `0` (exact) |
+| RMSNorm | no | sum of 4096 squares, `sqrt(4096) * eps = 3.8e-6`, and the division cancels most common-mode error | `1e-5` |
+| RoPE | no | elementwise; a few ulp of `sin`/`cos` between libm implementations | `2e-5` |
+| attention scores and softmax | no | 128-dot at `6.7e-7`, amplified by `exp` at logits of order 1 to 20, common mode removed by normalisation | `5e-5` |
+| attention output `kqv_out` | no | a convex combination whose weights sum to one, so it carries error without amplifying | `5e-5` |
+| Q, K, V projections | yes | q8_0 activation, `6/439.9` | `1.4e-2` |
+| attention output projection | yes | q8_0 activation | `1.4e-2` |
+| SwiGLU gate, up, down | yes | q8_0 activation; independent of the 14336 width | `1.4e-2` |
+| logits | yes | q8_0 activation, on top of accumulated drift | `1.4e-2`, plus the drift budget |
 
-The embedding lookup is the one exact comparison, and it is exact for a reason
-worth stating: no accumulation happens, so both sides perform the same f16
-scale decode and the same nibble arithmetic on the same bytes. If it is not
-exact, the block layout or the dequant is wrong, which is a defect and not a
-rounding difference.
+The embedding lookup is the one exact comparison, and it is exact for a reason:
+no accumulation happens, so both sides perform the same f16 scale decode and the
+same nibble arithmetic on the same bytes. A difference there is a defect in the
+block layout or the dequant, not rounding.
 
 Tolerances are ceilings, not targets. The observed error is recorded on every
-comparison and is expected to sit well below the ceiling. An observed error
-that jumps toward the ceiling without the code changing is itself a finding.
+comparison and is expected to sit well below. An observed error that moves
+toward the ceiling without the code changing is itself a finding.
 
 ## Drift
 
@@ -295,6 +408,22 @@ tolerance.
 
 The drift table is printed for every full-pass run, not only on failure,
 because the trend is the signal and a single number cannot carry it.
+
+### Drift is the check on keeping the exact f32 path
+
+Per-layer error now starts near `1e-3` rather than near `1e-5`, because each
+layer contains several q4_0 matmuls whose reference operand is quantised. That
+raises the stakes on the trend: with a larger starting error, a systematic
+component compounds faster and has less room before it swamps the signal.
+
+So unit 7 must show the growth ratio `rel(N)/rel(N-1)` **decaying toward 1**,
+which is what independent per-layer error looks like when it adds in
+quadrature. A ratio that holds steady above 1 means each layer re-injects a
+correlated error rather than an independent one, and no per-layer tolerance
+would catch it.
+
+If unit 7 does not show that decay, keeping the exact f32 path was the wrong
+call and the decision is revisited rather than the tolerance widened.
 
 ## What counts as a failed comparison
 
