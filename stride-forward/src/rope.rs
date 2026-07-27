@@ -55,6 +55,13 @@ impl Rope {
     /// rounded angles and not merely on the closed form.
     pub fn angles(&self, position: u32) -> Vec<f32> {
         let mut cache = vec![0.0f32; self.n_dims];
+        self.angles_into(position, &mut cache);
+        cache
+    }
+
+    /// `angles` into a caller-owned buffer, for the generation path where no
+    /// allocation is permitted. Identical arithmetic in an identical order.
+    pub fn angles_into(&self, position: u32, cache: &mut [f32]) {
         let scale = self.theta_scale();
         let mut theta = position as f32;
         for j in 0..self.n_dims / 2 {
@@ -62,7 +69,6 @@ impl Rope {
             cache[2 * j + 1] = theta.sin();
             theta *= scale;
         }
-        cache
     }
 
     /// Rotates in place.
@@ -91,10 +97,59 @@ impl Rope {
             });
         }
 
+        let mut cache = vec![0.0f32; self.n_dims];
+        self.rotate(x, head_dim, n_heads, positions, &mut cache);
+        Ok(())
+    }
+
+    /// `apply` with a caller-owned angle buffer, for the generation path.
+    ///
+    /// The buffer must hold `n_dims` values. Splitting this out rather than
+    /// changing `apply` keeps the uncached path's signature, and therefore its
+    /// step 4 gate, exactly as it was.
+    pub fn apply_into(
+        &self,
+        x: &mut [f32],
+        head_dim: usize,
+        n_heads: usize,
+        positions: &[u32],
+        cache: &mut [f32],
+    ) -> Result<(), ForwardError> {
+        if head_dim < self.n_dims {
+            return Err(ForwardError::RopeHeadDim {
+                head_dim,
+                n_dims: self.n_dims,
+            });
+        }
+        let expected = positions.len() * n_heads * head_dim;
+        if x.len() != expected {
+            return Err(ForwardError::OutputLen {
+                expected,
+                actual: x.len(),
+            });
+        }
+        if cache.len() < self.n_dims {
+            return Err(ForwardError::OutputLen {
+                expected: self.n_dims,
+                actual: cache.len(),
+            });
+        }
+        self.rotate(x, head_dim, n_heads, positions, cache);
+        Ok(())
+    }
+
+    fn rotate(
+        &self,
+        x: &mut [f32],
+        head_dim: usize,
+        n_heads: usize,
+        positions: &[u32],
+        cache: &mut [f32],
+    ) {
         let token_stride = n_heads * head_dim;
         for (t, &position) in positions.iter().enumerate() {
             // One angle table per token, shared by every head of that token.
-            let cache = self.angles(position);
+            self.angles_into(position, cache);
             for h in 0..n_heads {
                 let base = t * token_stride + h * head_dim;
                 for j in 0..self.n_dims / 2 {
@@ -106,6 +161,5 @@ impl Rope {
                 }
             }
         }
-        Ok(())
     }
 }

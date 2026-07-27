@@ -97,18 +97,56 @@ impl FeedForward {
             });
         }
 
-        let mut gate = vec![0.0f32; self.intermediate];
-        let mut up = vec![0.0f32; self.intermediate];
-        let mut act = vec![0.0f32; self.intermediate];
+        let mut scratch = FfnScratch::new(self.intermediate);
+        self.forward_into(x, w_gate, w_up, w_down, &mut scratch, out)
+    }
+
+    /// `forward` with caller-owned intermediates, for the generation path
+    /// where no allocation is permitted.
+    ///
+    /// Identical arithmetic in an identical order; `forward` is this function
+    /// with a freshly allocated scratch, so the two cannot drift apart.
+    pub fn forward_into(
+        &self,
+        x: &[f32],
+        w_gate: &QTensor,
+        w_up: &QTensor,
+        w_down: &QTensor,
+        scratch: &mut FfnScratch,
+        out: &mut [f32],
+    ) -> Result<(), ForwardError> {
+        if scratch.gate.len() != self.intermediate {
+            return Err(ForwardError::OutputLen {
+                expected: self.intermediate,
+                actual: scratch.gate.len(),
+            });
+        }
         for (xr, or) in x
             .chunks_exact(self.hidden)
             .zip(out.chunks_exact_mut(self.hidden))
         {
-            linear::project(w_gate, xr, &mut gate)?;
-            linear::project(w_up, xr, &mut up)?;
-            swiglu(&gate, &up, &mut act)?;
-            linear::project(w_down, &act, or)?;
+            linear::project(w_gate, xr, &mut scratch.gate)?;
+            linear::project(w_up, xr, &mut scratch.up)?;
+            swiglu(&scratch.gate, &scratch.up, &mut scratch.act)?;
+            linear::project(w_down, &scratch.act, or)?;
         }
         Ok(())
+    }
+}
+
+/// The three intermediate-width buffers a feed-forward pass needs.
+pub struct FfnScratch {
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    act: Vec<f32>,
+}
+
+impl FfnScratch {
+    pub fn new(intermediate: usize) -> Self {
+        FfnScratch {
+            gate: vec![0.0f32; intermediate],
+            up: vec![0.0f32; intermediate],
+            act: vec![0.0f32; intermediate],
+        }
     }
 }

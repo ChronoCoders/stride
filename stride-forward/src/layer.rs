@@ -92,6 +92,18 @@ impl Layer {
         &self.ffn
     }
 
+    pub fn rope(&self) -> &Rope {
+        &self.rope
+    }
+
+    pub fn hidden(&self) -> usize {
+        self.hidden
+    }
+
+    pub fn eps(&self) -> f32 {
+        self.eps
+    }
+
     /// Runs the layer, returning every intermediate.
     ///
     /// The two residuals are the load-bearing wiring. `ffn_inp` adds the

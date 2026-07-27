@@ -73,6 +73,24 @@ impl<'a> Unembedding<'a> {
     /// token. Accumulation is sequential f32, matching the exact path the rest
     /// of the forward pass takes.
     pub fn project_rows(&self, x: &[f32], out: &mut [f32]) -> Result<(), ForwardError> {
+        let mut row = vec![0.0f32; self.hidden];
+        self.project_rows_into(x, &mut row, out)
+    }
+
+    /// `project_rows` with a caller-owned row buffer, for the generation path
+    /// where no allocation is permitted.
+    pub fn project_rows_into(
+        &self,
+        x: &[f32],
+        w: &mut [f32],
+        out: &mut [f32],
+    ) -> Result<(), ForwardError> {
+        if w.len() != self.hidden {
+            return Err(ForwardError::OutputLen {
+                expected: self.hidden,
+                actual: w.len(),
+            });
+        }
         if !x.len().is_multiple_of(self.hidden) {
             return Err(ForwardError::RaggedRows {
                 len: x.len(),
@@ -87,7 +105,6 @@ impl<'a> Unembedding<'a> {
             });
         }
 
-        let mut w = vec![0.0f32; self.hidden];
         for v in 0..self.vocab {
             let start = v * self.row_bytes;
             let bytes = self
@@ -95,11 +112,11 @@ impl<'a> Unembedding<'a> {
                 .blocks
                 .get(start..start + self.row_bytes)
                 .ok_or(ForwardError::UnembeddingRange { row: v })?;
-            q6_k::dequant_row(bytes, &mut w).map_err(ForwardError::Q6K)?;
+            q6_k::dequant_row(bytes, w).map_err(ForwardError::Q6K)?;
 
             for (r, xr) in x.chunks_exact(self.hidden).enumerate() {
                 let mut acc = 0.0f32;
-                for (a, b) in xr.iter().zip(&w) {
+                for (a, b) in xr.iter().zip(&*w) {
                     acc += a * b;
                 }
                 out[r * self.vocab + v] = acc;

@@ -6,6 +6,8 @@
 use std::fmt;
 
 pub mod attention;
+pub mod cache;
+pub mod decode;
 pub mod embed;
 pub mod ffn;
 pub mod layer;
@@ -16,8 +18,10 @@ pub mod rope;
 pub mod unembed;
 
 pub use attention::{Attention, causal_mask, softmax};
+pub use cache::{KvCache, PAGE_LEN, POISON};
+pub use decode::{Decoder, attend_cached};
 pub use embed::Embedding;
-pub use ffn::{FeedForward, silu, swiglu};
+pub use ffn::{FeedForward, FfnScratch, silu, swiglu};
 pub use layer::{Layer, LayerTrace, LayerWeights};
 pub use model::{Model, ModelTrace, ModelWeights};
 pub use linear::{project, project_rows};
@@ -71,6 +75,19 @@ pub enum ForwardError {
     UnembeddingRange { row: usize },
     /// The Q6_K expansion rejected the call.
     Q6K(stride::q6_k::Q6KError),
+    /// Cache geometry is unusable.
+    CacheShape { n_layers: usize, n_kv_heads: usize, head_dim: usize, max_tokens: usize },
+    /// A layer index is not below the cache's layer count.
+    CacheLayer { layer: usize, n_layers: usize },
+    /// A position is at or past the reserved capacity. The cache does not grow
+    /// and does not drop the oldest tokens to make room.
+    CacheFull { position: usize, max_tokens: usize },
+    /// A position's page was never mapped, so nothing has been written there.
+    CacheUnmapped { layer: usize, position: usize },
+    /// The free list is empty, which means the reservation was too small.
+    CacheExhausted,
+    /// Positions were committed out of order or with a gap.
+    CachePosition { expected: usize, actual: usize },
     /// The GEMV kernel rejected the call.
     Gemv(stride::GemvError),
 }
@@ -140,6 +157,26 @@ impl fmt::Display for ForwardError {
                 write!(f, "unembedding row {row} runs past the tensor")
             }
             Self::Q6K(e) => write!(f, "{e}"),
+            Self::CacheShape { n_layers, n_kv_heads, head_dim, max_tokens } => write!(
+                f,
+                "cache geometry is unusable: {n_layers} layers, {n_kv_heads} kv heads, \
+                 width {head_dim}, {max_tokens} tokens"
+            ),
+            Self::CacheLayer { layer, n_layers } => {
+                write!(f, "layer {layer} is not below the cache's {n_layers} layers")
+            }
+            Self::CacheFull { position, max_tokens } => write!(
+                f,
+                "position {position} is past the {max_tokens} tokens reserved; the cache does \
+                 not grow and does not evict to make room"
+            ),
+            Self::CacheUnmapped { layer, position } => {
+                write!(f, "layer {layer} position {position} has no mapped page")
+            }
+            Self::CacheExhausted => write!(f, "no free cache pages remain"),
+            Self::CachePosition { expected, actual } => {
+                write!(f, "positions must be committed in order: expected {expected}, got {actual}")
+            }
             Self::Gemv(e) => write!(f, "{e}"),
         }
     }

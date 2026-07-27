@@ -221,6 +221,28 @@ demonstration rather than by reading the code.
 - head stride wrong within a page
 - cache written before RoPE instead of after
 
+### The page-index mutant is equivalent unless it desynchronises
+
+Recorded because it cost a result and would cost another one later.
+
+`reserve`, `write` and `gather_into` all resolve a position through a single
+private `entry()`. Perturbing the page arithmetic **inside** `entry` therefore
+relabels where every position lives, identically on the write and on the read,
+and the data round-trips perfectly. `position / PAGE_LEN` changed to
+`(position + 1) / PAGE_LEN` is still a bijection: page 1 then holds positions 15
+through 30 at slots 15, 0, 1 ... 14, sixteen positions in sixteen distinct
+slots, with no collision and nothing out of range.
+
+So that mutation is **equivalent**, and a campaign that counts it as a survivor
+is reporting a gap that does not exist while failing to test the thing it
+named. The mutation that does test it perturbs the page lookup at the
+`gather_into` call site alone, so that the read disagrees with the write.
+
+The reason the naive form is equivalent is worth keeping as a property rather
+than filed as an annoyance: sharing one `entry()` between read and write makes
+a read/write page disagreement unreachable from inside the indexing itself.
+Every remaining way to get the page wrong has to come from a caller.
+
 ## Constraints
 
 Unchanged from the rest of the project, restated because they bind here:
