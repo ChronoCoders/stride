@@ -15,6 +15,7 @@ pub mod model;
 pub mod linear;
 pub mod rmsnorm;
 pub mod rope;
+pub mod sample;
 pub mod unembed;
 
 pub use attention::{Attention, causal_mask, softmax};
@@ -27,6 +28,7 @@ pub use model::{Model, ModelTrace, ModelWeights};
 pub use linear::{project, project_rows};
 pub use rmsnorm::{rms_norm, rms_norm_rows, rms_scale};
 pub use rope::Rope;
+pub use sample::{Config as SampleConfig, Rng, SampleError, Sampler, argmax};
 pub use unembed::Unembedding;
 
 /// Why a forward-pass operation was rejected.
@@ -88,6 +90,8 @@ pub enum ForwardError {
     CacheExhausted,
     /// Positions were committed out of order or with a gap.
     CachePosition { expected: usize, actual: usize },
+    /// Sampling rejected the call.
+    Sample(sample::SampleError),
     /// The GEMV kernel rejected the call.
     Gemv(stride::GemvError),
 }
@@ -177,6 +181,7 @@ impl fmt::Display for ForwardError {
             Self::CachePosition { expected, actual } => {
                 write!(f, "positions must be committed in order: expected {expected}, got {actual}")
             }
+            Self::Sample(e) => write!(f, "{e}"),
             Self::Gemv(e) => write!(f, "{e}"),
         }
     }

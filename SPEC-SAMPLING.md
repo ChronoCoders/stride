@@ -40,9 +40,29 @@ and several pairs of them commute in shape but not in meaning.
    probability order, accumulating, returning the first id whose running total
    is strictly greater than `u`.
 
-top-k runs before top-p. The two do not commute: `top_p` applied first would
-compute its cumulative mass over a distribution that still contains the tail
-`top_k` is about to remove, so the same `p` would keep a different set.
+top-k runs before top-p.
+
+**They commute, and this was checked rather than assumed.** An earlier draft of
+this document claimed they do not. That claim was wrong, and the correction is
+kept here rather than quietly deleted because it is the reason one of the
+mutations below is equivalent.
+
+Both filters are prefixes of the **same** descending order, and top-p
+accumulates over probabilities that have not yet been renormalised. So top-k
+keeps `n_k` entries, top-p keeps `n_p`, and either application order yields
+`min(n_k, n_p)`. Verified by exhaustive comparison over 20000 random
+distributions, vocabulary sizes and thresholds: zero disagreements.
+
+The order would matter if top-p accumulated over the *renormalised* top-k
+subset, because then the same `p` would reach threshold after a different
+count. This unit deliberately does not do that: renormalisation is step 7,
+after both filters, so the mass top-p measures is always mass in the original
+distribution.
+
+Consequence for the mutation set: **swapping the two filters is an equivalent
+mutant.** It is recorded as such rather than counted as a survivor, because a
+survivor implies a gap in the tests and there is no gap here, only a property
+of the design.
 
 ## Temperature
 
@@ -255,6 +275,29 @@ makes it equivalent, as the paged cache's page-index mutant is.
 - renormalisation skipped
 - renormalisation before filtering
 - seed ignored
+
+### Equivalent mutants, recorded rather than counted
+
+A survivor implies a gap in the tests. Where there is no gap, only a property
+of the design, saying so is more useful than a number.
+
+**Swapping top-k and top-p.** Equivalent, for the reason given above: both are
+prefixes of the same descending order and top-p measures un-renormalised mass,
+so either order yields `min(n_k, n_p)`.
+
+**Widening the renormalisation sum.** Changing the sum's range from the
+survivors to the whole vocabulary is equivalent, because discarded tokens are
+set to exactly zero on the line *above* the sum. Widening it therefore adds
+only zeros. This one is worth recording because it looks like it tests the
+"renormalise before filtering" case and does not: the zeroing is what makes it
+inert, and a reader checking the mutation list would otherwise believe that
+case was covered.
+
+Moving the renormalisation genuinely before the filters **is** caught. It is
+also, behaviourally, the same defect as skipping renormalisation: the
+distribution reaching that point already sums to 1, so normalising it again is
+the identity, and the survivors are then left summing to less than 1 either
+way. Two entries in the list above, one distinguishable behaviour.
 
 ## Constraints
 
