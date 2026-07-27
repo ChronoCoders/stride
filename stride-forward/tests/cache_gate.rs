@@ -18,7 +18,7 @@ mod cache_reference;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use cache_reference::{
     BOUNDARIES_CROSSED, LAYER_LAST_ROW, LOGITS, LOGITS_WIDTH, N_LAYERS, N_TOKENS, PROMPT,
@@ -43,17 +43,31 @@ fn cumulative_bound(n: usize) -> f32 {
 /// than asserted in a comment.
 struct Counting;
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
-static COUNTING: AtomicBool = AtomicBool::new(false);
+// Per thread, not global. cargo runs tests in parallel, so a global counter
+// enabled here would also count allocations made by the other tests on their
+// own threads, and the measurement would depend on the schedule rather than on
+// the code. A global version of this counter did exactly that in the sampling
+// gate, reporting an allocation for code that makes none.
+//
+// `const`-initialised `Cell`s with no destructor, so touching the thread-local
+// cannot itself allocate and cannot recurse into this allocator.
+thread_local! {
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
 
 // SAFETY: every method forwards to the system allocator with the layout it was
-// given, unchanged, and only adds a relaxed counter increment. No pointer is
-// created, adjusted or freed here.
+// given, unchanged, and only adds a thread-local counter increment. No pointer
+// is created, adjusted or freed here.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOCS.fetch_add(1, Ordering::Relaxed);
-        }
+        // `try_with` rather than `with`: during thread teardown the
+        // thread-local is gone, and panicking inside the allocator would abort.
+        let _ = COUNTING.try_with(|c| {
+            if c.get() {
+                let _ = ALLOCS.try_with(|a| a.set(a.get() + 1));
+            }
+        });
         // SAFETY: `layout` is forwarded exactly as received.
         unsafe { System.alloc(layout) }
     }
@@ -158,6 +172,7 @@ struct Runs {
     cached_result_norm: Vec<f32>,
     cached_layer_last: Vec<Vec<f32>>,
     step_allocations: usize,
+    control_allocations: usize,
 }
 
 fn runs() -> &'static Runs {
@@ -181,19 +196,28 @@ fn runs() -> &'static Runs {
         let mut d = Decoder::new(&m, &w, N_TOKENS).expect("decoder");
         let mut cached_logits = vec![0.0f32; LOGITS_WIDTH];
         let mut step_allocations = 0usize;
+        let mut control_allocations = 0usize;
         for (position, row) in embd.chunks_exact(hidden).enumerate() {
             // Measure one steady-state step, after the first page boundary so
             // the page table is already warm and any growth would show.
             let measure = position == N_TOKENS - 1;
             if measure {
-                ALLOCS.store(0, Ordering::Relaxed);
-                COUNTING.store(true, Ordering::Relaxed);
+                ALLOCS.set(0);
+                COUNTING.set(true);
             }
             d.step(&m, &w, row, position).expect("cached step");
             if measure {
                 d.logits_into(&u, &mut cached_logits).expect("cached logits");
-                COUNTING.store(false, Ordering::Relaxed);
-                step_allocations = ALLOCS.load(Ordering::Relaxed);
+                COUNTING.set(false);
+                step_allocations = ALLOCS.get();
+
+                // The counter must be able to see an allocation on this
+                // thread, or the zero above is vacuous.
+                ALLOCS.set(0);
+                COUNTING.set(true);
+                std::hint::black_box(vec![0u8; 64]);
+                COUNTING.set(false);
+                control_allocations = ALLOCS.get();
             }
         }
 
@@ -207,6 +231,7 @@ fn runs() -> &'static Runs {
             cached_result_norm: d.result_norm().to_vec(),
             cached_layer_last,
             step_allocations,
+            control_allocations,
         }
     })
 }
@@ -295,6 +320,10 @@ fn a_generation_step_allocates_nothing() {
         "a steady-state step plus its logit projection performed {} allocations; \
          every buffer is supposed to be reserved in Decoder::new",
         r.step_allocations
+    );
+    assert!(
+        r.control_allocations > 0,
+        "the allocation counter never fires, so the zero above proves nothing"
     );
 }
 
