@@ -1,0 +1,16 @@
+[package]
+name = "stride-serve"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+stride-forward = { path = "../stride-forward" }
+stride-generate = { path = "../stride-generate" }
+stride-gguf = { path = "../stride-gguf" }
+stride-tokenizer = { path = "../stride-tokenizer" }
+
+[lib]
+name = "stride_serve"
+path = "src/lib.rs"

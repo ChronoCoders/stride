@@ -48,6 +48,16 @@ name = "stride-kernels"
 version = "0.1.0"
 
 [[package]]
+name = "stride-serve"
+version = "0.1.0"
+dependencies = [
+ "stride-forward",
+ "stride-generate",
+ "stride-gguf",
+ "stride-tokenizer",
+]
+
+[[package]]
 name = "stride-tokenizer"
 version = "0.1.0"
 dependencies = [
