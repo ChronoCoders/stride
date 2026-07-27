@@ -265,6 +265,42 @@ survivors justified by demonstration, equivalents recorded here.
 - auth check skipped when the flag is off
 - bind address ignored
 
+### Campaign findings
+
+**"Timer started after the region it measures" survives, and it is not an
+equivalent mutant.** It excludes the sampling cost from every recorded figure,
+so the measurement genuinely changes. What it is, is unresolvable on this box,
+and that is a measurement rather than an opinion:
+
+| quantity | measured |
+|---|---|
+| greedy sampling, 128256-wide argmax | 249,000 ns |
+| temperature with top-k and top-p, including the 128256 sort | 1,562,800 ns |
+| decode step median, load average 0.40 | 6,315,363,065 ns |
+| decode step median, load average 1.58 | 4,032,131,537 ns |
+
+The omission is at most **0.039%** of a step. The run-to-run variance between
+those two decode medians is **57%**. The signal is roughly 1450 times smaller
+than the noise, so no timing bound this box can hold will separate them.
+
+`the_sampling_cost_the_timer_could_omit_is_below_this_box_s_noise_floor`
+measures this rather than asserting it, and guards the claim: it fails if
+sampling ever exceeds one percent of a step, at which point the mutant becomes
+catchable and this note must be revisited. Catching it would need either a
+machine whose variance is under a tenth of a percent, or a seam in the library
+that exists only for the test, and neither is worth having.
+
+Note the two decode medians above are also the plainest available statement of
+why no figure from this box is a result: the same code, the same prompt, 57%
+apart on load alone.
+
+**Everything else in the unit 1 list is caught.** Three of the eight initially
+survived because the gate tested `Latency` against a synthetic region and never
+drove a `Generator`, so the timer boundaries themselves were untested. Adding
+model-backed boundary tests killed two of the three. That gap is the same shape
+as the vacuous EOS assertion in SPEC-GENERATE.md: a test that appears to cover
+a property while never touching the code that implements it.
+
 ## Constraints
 
 - Zero third-party runtime dependencies.

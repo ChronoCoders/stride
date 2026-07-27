@@ -7,6 +7,7 @@
 //! rotary angles at zero and produces fluent, wrong text.
 
 use std::fmt;
+use std::time::Instant;
 
 use stride_forward::rmsnorm::EPS_KEY;
 use stride_forward::rope::{DIM_COUNT_KEY, FREQ_BASE_KEY};
@@ -14,6 +15,10 @@ use stride_forward::{
     Attention, Decoder, Embedding, FeedForward, ForwardError, Layer, Model, ModelWeights, Q6KTensor,
     Rope, SampleConfig, SampleError, Sampler, Unembedding,
 };
+pub mod latency;
+
+pub use latency::{Latency, LatencyError, Summary};
+
 use stride_gguf::Gguf;
 use stride_tokenizer::{Tokenizer, TokenizerError};
 
@@ -36,6 +41,8 @@ pub enum GenerateError {
     TrailingBytes { pending: usize },
     /// The pending bytes cannot begin a valid character however they continue.
     InvalidUtf8 { at: usize },
+    /// Latency recording was rejected.
+    Latency(LatencyError),
 }
 
 impl fmt::Display for GenerateError {
@@ -59,6 +66,7 @@ impl fmt::Display for GenerateError {
             Self::InvalidUtf8 { at } => {
                 write!(f, "token bytes are not valid UTF-8 at offset {at}")
             }
+            Self::Latency(e) => write!(f, "{e}"),
         }
     }
 }
@@ -78,6 +86,12 @@ impl From<SampleError> for GenerateError {
 impl From<TokenizerError> for GenerateError {
     fn from(e: TokenizerError) -> Self {
         GenerateError::Tokenizer(e)
+    }
+}
+
+impl From<LatencyError> for GenerateError {
+    fn from(e: LatencyError) -> Self {
+        GenerateError::Latency(e)
     }
 }
 
@@ -184,6 +198,10 @@ pub struct Generator<'a> {
     capacity: usize,
     /// Prompt tokens, so callers can distinguish prompt from continuation.
     prompt_len: usize,
+    /// Timings, recorded around model work only. Owned here rather than left
+    /// to the caller so the boundary cannot drift: detokenisation and any
+    /// transport sit outside every timed region by construction.
+    latency: Latency,
     eos: u32,
     prefilled: bool,
 }
@@ -251,6 +269,7 @@ impl<'a> Generator<'a> {
             position: 0,
             capacity,
             prompt_len: 0,
+            latency: Latency::with_capacity(capacity),
             eos: tokenizer.eos_id(),
             prefilled: false,
         })
@@ -269,6 +288,15 @@ impl<'a> Generator<'a> {
     /// Prompt tokens consumed by prefill.
     pub fn prompt_len(&self) -> usize {
         self.prompt_len
+    }
+
+    /// Recorded timings. Prefill and decode are kept apart.
+    pub fn latency(&self) -> &Latency {
+        &self.latency
+    }
+
+    pub fn latency_mut(&mut self) -> &mut Latency {
+        &mut self.latency
     }
 
     /// Logits for the most recent position.
@@ -302,9 +330,12 @@ impl<'a> Generator<'a> {
                 capacity: self.capacity,
             });
         }
+        let started = Instant::now();
         for &id in ids {
             self.feed(id)?;
         }
+        self.latency
+            .set_prefill_ns(started.elapsed().as_nanos() as u64);
         self.prompt_len = ids.len();
         self.prefilled = true;
         Ok(())
@@ -319,11 +350,20 @@ impl<'a> Generator<'a> {
         if !self.prefilled {
             return Err(GenerateError::NotPrefilled);
         }
+        // The timed region is exactly the model work: sampling, the forward
+        // pass, and the logit projection. Nothing the caller does with the
+        // token afterwards is inside it.
+        let started = Instant::now();
         let id = self.sampler.sample(&self.logits, cfg)?;
         if id == self.eos {
+            // EOS produces no token, so it is not a decode sample. Recording
+            // it would mix a sample-only step into a distribution of full
+            // forward passes.
             return Ok(id);
         }
         self.feed(id)?;
+        self.latency
+            .push_decode_ns(started.elapsed().as_nanos() as u64)?;
         Ok(id)
     }
 
