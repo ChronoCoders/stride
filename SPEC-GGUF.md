@@ -12,8 +12,22 @@ unit of the personal-use engine that grows from it, specified on its own.
 
 bartowski's `Meta-Llama-3-8B-Instruct-GGUF`, the **Q4_0** variant only:
 `Meta-Llama-3-8B-Instruct-Q4_0.gguf`, roughly 4.3 GB. Not Q4_K_M, not any
-K-quant. The kernels read ggml q4_0 blocks and only that; a K-quant file is a
-rejected input, not something to convert.
+K-quant file. A K-quant file is a rejected input, not something to convert.
+
+**The unembedding in this file is Q6_K, not q4_0.** Measured across the file:
+225 tensors are q4_0, 65 are f32, and exactly one, `output.weight`, is ggml
+type 14. llama.cpp keeps the unembedding at higher precision even in a Q4_0
+build, so "a Q4_0 file" never meant every tensor is q4_0, and the original
+claim that the kernels read q4_0 "and only that" was wrong about this file
+rather than a constraint the file violated.
+
+Q6_K therefore has its own reader and its own expansion, `stride::q6_k`,
+covered under "Q6_K on-disk layout" below. It is a second supported layout, not
+a widening of the q4_0 kernel: `simd.rs` and the q4_0 block reader are
+unchanged, and the two tensor types are distinct at the Rust type level so
+neither can be handed to the other's decoder. Nothing else about the
+K-quant rejection changes; a file whose *projection* tensors are K-quantised is
+still refused.
 
 The file is located at runtime from the `STRIDE_GGUF` environment variable. The
 reader never hardcodes a path and never searches for the file.
@@ -137,10 +151,15 @@ The dims above are the ggml order (fastest-varying first): a `[K, M]` tensor is
 ### Subset this unit exposes
 
 The q4_0 projection tensors, which is what the GEMV kernel consumes:
-`token_embd`, `output`, and per block `attn_q/k/v/output` and
-`ffn_gate/up/down`. The f32 norm tensors are located and their bytes are
-reachable, but dequantizing them is not this unit's job. This unit does not
-build a forward pass; it maps names to bytes and decodes q4_0.
+`token_embd` and per block `attn_q/k/v/output` and `ffn_gate/up/down`. The f32
+norm tensors are located and their bytes are reachable, but dequantizing them is
+not this unit's job. This unit does not build a forward pass; it maps names to
+bytes and decodes q4_0.
+
+`output` is **not** in that list. It is Q6_K and is reached through `q6_k()`,
+which returns a `Q6KTensor` rather than a `QTensor`. Asking for it as q4_0 is a
+`TensorType` error, and asking for a q4_0 tensor as Q6_K is the same error the
+other way round.
 
 ### q4_0 on-disk layout
 
@@ -161,6 +180,39 @@ is decoded by the same hand-written `stride::q4_0::f16_to_f32`.
 The tensor's total data length must be a whole number of blocks. A q4_0 tensor
 whose byte length is not a multiple of 18, or does not equal
 `blocks * 18` for its declared dims, is malformed.
+
+### Q6_K on-disk layout
+
+A Q6_K tensor is a contiguous array of **210-byte super-blocks, 256 weights
+each**, exactly `stride::q6_k`:
+
+- bytes `0..128`: `ql`, the low 4 bits of each weight
+- bytes `128..192`: `qh`, four 2-bit fields per byte holding the high bits
+- bytes `192..208`: 16 `int8` sub-block scales, one per 16 weights
+- bytes `208..210`: f16 super-block scale, little-endian, decoded by the same
+  `stride::q4_0::f16_to_f32`
+
+Each weight is six bits split across `ql` and `qh`, stored biased, so the value
+is `(low | high << 4) - 32` in the range `-32..31`, and the result is
+`d * scale[i / 16] * q`. The multiply order is the reference's and is kept:
+`(d * scale) * q`.
+
+This layout is where a reader goes wrong quietly. The six bits are recombined
+from two arrays, and every wrong recombination, a swapped nibble, a bit pair
+read at the wrong shift, a sub-block scale off by one, still produces values of
+an entirely plausible magnitude. Nothing about the output looks wrong.
+
+**So the expansion is verified against llama.cpp's own gguf-py implementation**,
+on real blocks sampled across the whole `output.weight` tensor rather than
+taken from the front, compared as **bit equality**. A slow Rust expansion
+written alongside the fast one would only establish that two transcriptions of
+the same reading of the layout agree, and that reading is the thing in doubt.
+The generator is `tools/gen_q6k_reference.py`.
+
+The dims are read in ggml order, `dims[0]` the width each row reduces over and
+`dims[1]` the number of rows. Reversing them leaves the element count
+unchanged, so no length check can catch a transposed read; the recorded dims
+are compared directly instead.
 
 ## Rejected or malformed input
 

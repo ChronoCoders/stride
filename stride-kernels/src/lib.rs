@@ -8,6 +8,7 @@
 use std::fmt;
 
 pub mod q4_0;
+pub mod q6_k;
 pub mod scalar;
 pub mod simd;
 

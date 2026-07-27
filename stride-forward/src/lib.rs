@@ -13,6 +13,7 @@ pub mod model;
 pub mod linear;
 pub mod rmsnorm;
 pub mod rope;
+pub mod unembed;
 
 pub use attention::{Attention, causal_mask, softmax};
 pub use embed::Embedding;
@@ -22,6 +23,7 @@ pub use model::{Model, ModelTrace, ModelWeights};
 pub use linear::{project, project_rows};
 pub use rmsnorm::{rms_norm, rms_norm_rows, rms_scale};
 pub use rope::Rope;
+pub use unembed::Unembedding;
 
 /// Why a forward-pass operation was rejected.
 #[derive(Debug, PartialEq)]
@@ -58,8 +60,17 @@ pub enum ForwardError {
     ProjectionRank { rank: usize },
     /// Feed-forward widths are unusable.
     FfnShape { hidden: usize, intermediate: usize },
-    /// A weight the q4_0 kernel cannot read.
+    /// A weight neither quantised reader can decode.
     UnsupportedWeight { name: &'static str, ggml_type: u32 },
+    /// The unembedding's reduction width is zero or not a whole number of
+    /// Q6_K super-blocks.
+    UnembeddingWidth { hidden: usize },
+    /// The unembedding's byte length disagrees with its dims.
+    UnembeddingBytes { expected: usize, actual: usize },
+    /// A vocabulary row's bytes run past the end of the unembedding.
+    UnembeddingRange { row: usize },
+    /// The Q6_K expansion rejected the call.
+    Q6K(stride::q6_k::Q6KError),
     /// The GEMV kernel rejected the call.
     Gemv(stride::GemvError),
 }
@@ -116,8 +127,19 @@ impl fmt::Display for ForwardError {
             }
             Self::UnsupportedWeight { name, ggml_type } => write!(
                 f,
-                "{name} is ggml type {ggml_type}, which the q4_0 kernel cannot read"
+                "{name} is ggml type {ggml_type}, which no reader here can decode"
             ),
+            Self::UnembeddingWidth { hidden } => write!(
+                f,
+                "unembedding width {hidden} is zero or not a multiple of 256"
+            ),
+            Self::UnembeddingBytes { expected, actual } => {
+                write!(f, "unembedding must hold {expected} bytes, got {actual}")
+            }
+            Self::UnembeddingRange { row } => {
+                write!(f, "unembedding row {row} runs past the tensor")
+            }
+            Self::Q6K(e) => write!(f, "{e}"),
             Self::Gemv(e) => write!(f, "{e}"),
         }
     }

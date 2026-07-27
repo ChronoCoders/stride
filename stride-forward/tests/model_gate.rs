@@ -40,11 +40,28 @@ use model_reference::{
 };
 use stride_forward::rmsnorm::EPS_KEY;
 use stride_forward::rope::{DIM_COUNT_KEY, FREQ_BASE_KEY};
-use stride_forward::{Attention, FeedForward, Layer, Model, ModelTrace, ModelWeights, Rope};
-use stride_gguf::Gguf;
+use stride_forward::{
+    Attention, FeedForward, Layer, Model, ModelTrace, ModelWeights, Rope, Unembedding,
+};
+use stride_gguf::{Gguf, Q6KTensor};
 
-/// SPEC-FORWARD.md: anything reached through a q4_0 matmul.
+/// SPEC-FORWARD.md: anything reached through a q4_0 matmul, whose reference
+/// operand is q8_0 in 32-value blocks.
 const TOLERANCE_Q4_0: f32 = 1.4e-2;
+
+/// SPEC-FORWARD.md: the outlier ratio bound for Q8_K, the 256-value blocks the
+/// Q6_K unembedding quantises its activation to.
+///
+/// The 6 assumed for 32-value blocks does not transfer. A block's outlier
+/// ratio is the maximum of its samples, and that grows with the sample count,
+/// so the same rule applied at 256 gives a larger number. Derived in SPEC, not
+/// fitted: the measured value is 6.038 and this is 7.35.
+const OUTLIER_Q8_K: f32 = 7.35;
+
+/// The unembedding's own activation-quantisation bound. The divisor is the
+/// same 439.9 as q8_0: Q8_K's reference quantiser uses `-127.f/max`, verified
+/// in source, where a commented-out `-128.f/max` sits directly above it.
+const TOLERANCE_Q8_K: f32 = OUTLIER_Q8_K / 439.9;
 
 const POSITIONS: &[u32] = &[0, 1];
 
@@ -127,10 +144,16 @@ fn run(g: &Gguf) -> (ModelTrace, ModelWeights<'_>) {
     (t, w)
 }
 
-/// Whether the unembedding is readable by the q4_0 kernel. In this file it is
-/// Q6_K, so the logit comparisons cannot run and say so rather than passing.
-fn unembedding_is_readable(w: &ModelWeights) -> bool {
-    w.output.is_some()
+/// Binds the unembedding, which lives behind an `Option` because a file
+/// quantised some other way would land there rather than silently skipping the
+/// projection.
+fn unembedding<'a>(w: &'a ModelWeights<'a>) -> Unembedding<'a> {
+    let t = w.output.as_ref().expect("the Q6_K unembedding loaded");
+    Unembedding::new(Q6KTensor {
+        dims: t.dims.clone(),
+        blocks: t.blocks,
+    })
+    .expect("unembedding")
 }
 
 /// The last token's row of a hidden-state tensor, which is the row the
@@ -479,6 +502,23 @@ fn the_q8_0_outlier_ratio_is_measured_against_the_bound_it_assumes() {
             .unwrap_or(0),
         governing[N_LAYERS - 1].0
     );
+
+    // Only the effective ratio is gated, and deliberately so. The per-block
+    // form of the assumption is breached in every layer of this model, by up
+    // to 15x, and the bound still holds because what sets a tensor's relative
+    // rms error is the quadratic mean of the block maxima rather than the
+    // worst block. Asserting on `worst` here would fail a correct
+    // implementation; asserting nothing at all, which is what this test did
+    // when it was written, leaves SPEC-FORWARD.md's claim that `R` stays under
+    // 6 as an unchecked assertion in a document.
+    for (n, (eff, _)) in governing.iter().enumerate() {
+        assert!(
+            *eff <= ASSUMED,
+            "layer {n} has effective outlier ratio {eff:.3}, above the {ASSUMED} that the \
+             single-layer tolerance assumes, so {TOLERANCE_Q4_0:e} no longer bounds it and \
+             the derivation needs a per-layer treatment rather than a wider number"
+        );
+    }
 }
 
 #[test]
@@ -504,46 +544,119 @@ fn the_final_norm_matches_the_oracle() {
 }
 
 #[test]
-fn the_unembedding_is_not_a_q4_0_tensor() {
-    // Recorded as a fact about the file, not worked around. `output.weight` is
-    // the only tensor here that is neither q4_0 nor f32, so the logit
-    // projection cannot run on the q4_0 kernel and the logit comparisons below
-    // report that rather than passing vacuously.
+fn the_unembedding_is_q6_k_and_is_oriented_from_its_dims() {
     let g = gguf();
     let w = ModelWeights::load(&g).expect("weights");
-    assert!(
-        !unembedding_is_readable(&w),
-        "output.weight is now readable; the logit gates below should be enabled"
-    );
     assert_eq!(w.output_type, 14, "output.weight is expected to be Q6_K");
 
-    let m = model(&g);
-    let stub = vec![0.0f32; g.dims.embedding_length as usize];
-    match m.logits(&stub, &w) {
-        Err(stride_forward::ForwardError::UnsupportedWeight { name, ggml_type }) => {
-            assert_eq!(name, "output.weight");
-            assert_eq!(ggml_type, 14);
-        }
-        Err(e) => panic!("expected UnsupportedWeight, got {e}"),
-        Ok(_) => panic!("logits computed from an unreadable weight"),
+    // Orientation is the whole check. A transposed read of a {4096, 128256}
+    // tensor has exactly the same element count, so nothing but the dims
+    // separates it from a correct one.
+    let u = unembedding(&w);
+    assert_eq!(
+        u.hidden(),
+        g.dims.embedding_length as usize,
+        "reduction width is not the hidden size"
+    );
+    assert_eq!(u.vocab(), LOGITS_WIDTH, "vocabulary width");
+    assert_ne!(
+        u.hidden(),
+        u.vocab(),
+        "a square unembedding would make the orientation check vacuous"
+    );
+
+    // The q4_0 path must still refuse it. Both are dims plus bytes, and the
+    // wrong reader produces plausible numbers rather than an error.
+    match g.q4_0("output.weight") {
+        Err(stride_gguf::GgufError::TensorType { ggml_type, .. }) => assert_eq!(ggml_type, 14),
+        Err(e) => panic!("output.weight rejected for the wrong reason: {e}"),
+        Ok(_) => panic!("output.weight accepted as q4_0"),
     }
 }
 
+/// SPEC-FORWARD.md: the logits sit one matmul past layer 31, so they carry the
+/// accumulating bound at depth 32 combined in quadrature with the
+/// unembedding's own activation-quantisation bound.
+fn logits_bound() -> f32 {
+    let carried = cumulative_bound(N_LAYERS - 1);
+    (carried * carried + TOLERANCE_Q8_K * TOLERANCE_Q8_K).sqrt()
+}
+
+/// Token ids of the `k` largest logits, most likely first.
+fn top_k(v: &[f32], k: usize) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..v.len()).collect();
+    idx.sort_by(|a, b| v[*b].total_cmp(&v[*a]));
+    idx.truncate(k);
+    idx
+}
+
 #[test]
-fn the_logits_and_their_ranking_cannot_be_checked_yet() {
-    // The frozen oracle logits are here and the comparison is written, but the
-    // unembedding is Q6_K and the kernel reads q4_0 only. Failing loudly is the
-    // point: a skip would look identical to a pass.
+fn the_logits_match_the_oracle_and_the_top_ranking_agrees() {
     let g = gguf();
+    let hidden = g.dims.embedding_length as usize;
     let w = ModelWeights::load(&g).expect("weights");
-    assert_eq!(LOGITS_WIDTH, 128256, "oracle logit width");
+    let m = model(&g);
+    let t = m.forward(&embedding(&g), &w, POSITIONS).expect("forward");
+
     assert_eq!(LOGITS_TOKENS, 1, "reference keeps one row");
-    assert_eq!(rows(LOGITS).len(), LOGITS_WIDTH, "frozen logits are complete");
-    assert!(
-        !unembedding_is_readable(&w),
-        "the unembedding became readable, so this placeholder must be replaced \
-         by the real logit and ranking comparison"
+    assert_eq!(LOGITS_WIDTH, 128256, "oracle logit width");
+    let want = rows(LOGITS);
+    assert_eq!(want.len(), LOGITS_WIDTH, "frozen logits are complete");
+
+    // The reference kept only the sampling row, so project that row.
+    let last = last_row(&t.result_norm, hidden).to_vec();
+
+    // What the reference quantises here is Q8_K, 256-value blocks, not the
+    // 32-value q8_0 the layer matmuls use. Confirmed from llama.cpp's type
+    // traits: Q6_K's vec_dot_type is GGML_TYPE_Q8_K. Wider blocks admit a
+    // larger outlier ratio, so the assumption is measured rather than carried
+    // over from the 32-value case.
+    let (eff, worst) = outlier_ratio(&last, 256);
+    eprintln!("result_norm Q8_K outlier ratio: effective {eff:.3}, worst block {worst:.3}");
+
+    let got = m.logits(&last, &w).expect("logits");
+    assert_eq!(
+        got.len(),
+        LOGITS_WIDTH,
+        "logits are vocabulary width, not hidden width"
     );
+    assert_ne!(
+        got.len(),
+        hidden,
+        "a hidden-width result would mean the projection never widened"
+    );
+
+    let bound = logits_bound();
+    let rel = relative(&got, &want);
+    eprintln!(
+        "logits: observed relative rms {rel:e}, permitted {bound:e} ({:.1}% used)",
+        100.0 * rel / bound
+    );
+
+    // Ranking is what step 6 will actually consume, and it can disagree while
+    // the rms error looks fine, so it is checked as ids in order and not as a
+    // second look at the same magnitudes.
+    let top_got = top_k(&got, 5);
+    let top_want = top_k(&want, 5);
+    eprintln!("top 5 ids, stride {top_got:?}");
+    eprintln!("top 5 ids, oracle {top_want:?}");
+    for (rank, id) in top_want.iter().enumerate() {
+        eprintln!(
+            "  rank {rank}: id {id}, stride {:e}, oracle {:e}",
+            got[*id], want[*id]
+        );
+    }
+
+    assert_eq!(
+        top_got, top_want,
+        "the top 5 token ids disagree with the oracle, in identity or in order"
+    );
+    assert!(
+        eff <= OUTLIER_Q8_K,
+        "the Q8_K outlier ratio {eff:.3} breaches the {OUTLIER_Q8_K} the bound assumes, so \
+         the logit bound needs a further derivation rather than a wider number"
+    );
+    assert!(rel <= bound, "logits exceed the bound: {rel:e} > {bound:e}");
 }
 
 #[test]

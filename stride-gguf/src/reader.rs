@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use stride::q4_0::{BLOCK_BYTES, QK};
+use stride::q6_k::{BLOCK_BYTES as Q6K_BLOCK_BYTES, QK_K};
 
 use crate::mmap::Mmap;
-use crate::{FILE_TYPE_Q4_0, GGML_TYPE_F32, GGML_TYPE_Q4_0, GgufError};
+use crate::{FILE_TYPE_Q4_0, GGML_TYPE_F32, GGML_TYPE_Q4_0, GGML_TYPE_Q6_K, GgufError};
 
 const MAGIC: u32 = 0x4655_4747; // "GGUF" little-endian
 const VERSION: u32 = 3;
@@ -204,6 +205,24 @@ pub struct QTensor<'a> {
     pub blocks: &'a [u8],
 }
 
+/// A Q6_K tensor's bytes, in the layout `stride::q6_k` defines.
+///
+/// Deliberately a different type from `QTensor` rather than the same one with
+/// a type tag. Both are dims plus a byte slice, and both block layouts decode
+/// to numbers of a plausible magnitude under the wrong reader, so the only
+/// place the confusion can be made impossible is the type.
+pub struct Q6KTensor<'a> {
+    pub dims: Vec<u64>,
+    /// A whole number of 210-byte super-blocks of 256 weights.
+    pub blocks: &'a [u8],
+}
+
+impl Q6KTensor<'_> {
+    pub fn block_count(&self) -> usize {
+        self.blocks.len() / Q6K_BLOCK_BYTES
+    }
+}
+
 impl QTensor<'_> {
     pub fn block_count(&self) -> usize {
         self.blocks.len() / BLOCK_BYTES
@@ -278,26 +297,38 @@ impl Gguf {
         }
     }
 
-    /// Returns a tensor's q4_0 blocks by ggml name.
-    pub fn q4_0(&self, name: &str) -> Result<QTensor<'_>, GgufError> {
+    /// Locates a quantised tensor of an expected ggml type.
+    ///
+    /// The type tag, the block multiple and the bounds are the same three
+    /// checks for every quantised layout; only the block geometry differs. It
+    /// is written once so a second layout cannot arrive with a weaker version
+    /// of the bounds check.
+    fn quantised(
+        &self,
+        name: &str,
+        expected: u32,
+        per_block: u64,
+        block_bytes: u64,
+    ) -> Result<(Vec<u64>, &[u8]), GgufError> {
         let info = self
             .tensors
             .get(name)
             .ok_or_else(|| GgufError::MissingTensor { name: name.to_owned() })?;
-        if info.ggml_type != GGML_TYPE_Q4_0 {
+        if info.ggml_type != expected {
             return Err(GgufError::TensorType {
                 name: name.to_owned(),
                 ggml_type: info.ggml_type,
+                expected,
             });
         }
         let elements: u64 = info.dims.iter().product();
-        if !elements.is_multiple_of(QK as u64) {
+        if !elements.is_multiple_of(per_block) {
             return Err(GgufError::TensorShape {
                 name: name.to_owned(),
                 elements,
             });
         }
-        let byte_len = (elements / QK as u64) * BLOCK_BYTES as u64;
+        let byte_len = (elements / per_block) * block_bytes;
         let start = self.data_offset + info.offset as usize;
         let end = start
             .checked_add(byte_len as usize)
@@ -307,10 +338,24 @@ impl Gguf {
                 end: start.saturating_add(byte_len as usize),
                 have: self.map.bytes().len(),
             })?;
-        Ok(QTensor {
-            dims: info.dims.clone(),
-            blocks: &self.map.bytes()[start..end],
-        })
+        Ok((info.dims.clone(), &self.map.bytes()[start..end]))
+    }
+
+    /// Returns a tensor's q4_0 blocks by ggml name.
+    pub fn q4_0(&self, name: &str) -> Result<QTensor<'_>, GgufError> {
+        let (dims, blocks) =
+            self.quantised(name, GGML_TYPE_Q4_0, QK as u64, BLOCK_BYTES as u64)?;
+        Ok(QTensor { dims, blocks })
+    }
+
+    /// Returns a tensor's Q6_K super-blocks by ggml name.
+    ///
+    /// In a q4_0 Llama 3 file this resolves for `output.weight` and nothing
+    /// else. See SPEC-GGUF.md.
+    pub fn q6_k(&self, name: &str) -> Result<Q6KTensor<'_>, GgufError> {
+        let (dims, blocks) =
+            self.quantised(name, GGML_TYPE_Q6_K, QK_K as u64, Q6K_BLOCK_BYTES as u64)?;
+        Ok(Q6KTensor { dims, blocks })
     }
 
     /// Reads an f32 tensor by ggml name, decoding from little-endian bytes.
@@ -326,6 +371,7 @@ impl Gguf {
             return Err(GgufError::TensorType {
                 name: name.to_owned(),
                 ggml_type: info.ggml_type,
+                expected: GGML_TYPE_F32,
             });
         }
         let elements: u64 = info.dims.iter().product();

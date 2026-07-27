@@ -171,9 +171,16 @@ applied, matching ggml's `GET_ROWS`.
 `logits = output.weight * x`, giving 128256.
 
 `output.weight` is **Q6_K**, not q4_0: the one tensor in this file that is
-neither q4_0 nor f32. Reading it needs a second quantisation format, which unit
-7 does not have, so unit 7 reaches `result_norm` and stops there. The absence is
-carried explicitly and the logit comparison fails loudly rather than skipping.
+neither q4_0 nor f32. See SPEC-GGUF.md for the layout and how the expansion is
+verified. It does not go through the q4_0 GEMV; the path expands a row of
+super-blocks to f32 and takes an exact f32 dot, which is the same arithmetic
+every other stage here uses. `simd.rs` is untouched.
+
+Orientation is asserted from the stored dims rather than inferred. The tensor
+is `{4096, 128256}` and a transposed read has an identical element count, so no
+length check can distinguish the two; the widths are taken from `dims[0]` and
+`dims[1]` and the vocabulary width is then cross-checked against
+`llama.vocab_size`.
 
 ### RoPE pairing, a named trap
 
@@ -478,6 +485,51 @@ The cumulative bound inheriting the single-layer bound's headroom almost
 exactly is the sign that it was derived from it rather than fitted to the
 observation it has to cover.
 
+### Deriving the logit tolerance, where the block size changes
+
+The unembedding is Q6_K, and llama.cpp's type traits give Q6_K a `vec_dot_type`
+of `GGML_TYPE_Q8_K`, read from source rather than assumed. So the activation
+entering the logit projection is quantised in **256-value blocks**, not the
+32-value q8_0 blocks every layer matmul uses.
+
+The divisor does not change. `quantize_row_q8_K_ref` uses `iscale = -127.f/max`,
+so the step is `amax/127` exactly as q8_0, and the relative error is again
+`R / (127 * sqrt(12)) = R / 439.9`. This is worth stating because a commented-out
+`const float iscale = -128.f/max;` sits on the line directly above the live one,
+and taking it would put the derivation 0.8% off for no visible reason.
+
+**The outlier ratio does change, and the 6 does not transfer.** `R` is built
+from the maximum of a block's samples, and the maximum grows with the sample
+count. For Gaussian samples the expected `max|z|/sigma` over `n` values goes as
+`sqrt(2 ln 2n)`, which is where the 2.9 quoted above for 32 values comes from:
+`sqrt(2 ln 64) = 2.88`. At 256 values it is `sqrt(2 ln 512) = 3.53`.
+
+The 32-value bound of 6 was set at roughly 2.07 times that Gaussian
+expectation, to leave room for heavier tails. Applying the **same rule** at 256
+scales it by the same ratio:
+
+```
+outlier bound at 256 = 6 * (3.53 / 2.88) = 7.35
+s_logits = 7.35 / 439.9 = 1.67e-2
+```
+
+This is derived from the block size, not fitted: the measured value is **6.038**
+and the bound is 7.35, so the derivation was not tuned to clear the
+observation. Had 7.35 come out below 6.038 the conclusion would have been that
+something other than block width is contributing, and the bound would not have
+been widened to cover it.
+
+The logits then sit one matmul past layer 31 and carry both terms:
+
+```
+bound(logits) = sqrt( bound(31)^2 + s_logits^2 )
+              = sqrt( 7.92e-2^2 + 1.67e-2^2 ) = 8.09e-2
+```
+
+**Observed 1.50e-2, or 18.5% of the bound.** The top five token ids agree with
+the oracle exactly, in identity and in order, which is the property step 6
+actually consumes and which a relative rms error cannot establish on its own.
+
 ### Isolated and accumulating are different comparisons
 
 These two are not interchangeable and must never be checked against each
@@ -515,11 +567,12 @@ values below are on `rms|a-b| / rms(oracle)`.
 | Q, K, V projections | yes | q8_0 activation, `6/439.9` | `1.4e-2` |
 | attention output projection | yes | q8_0 activation | `1.4e-2` |
 | SwiGLU gate, up, down | yes | q8_0 activation; independent of the 14336 width | `1.4e-2` |
-| logits | not yet | `output.weight` is Q6_K, which no reader here decodes | cannot run |
+| logits | yes, Q6_K not q4_0 | Q8_K activation, on top of accumulated drift | see below |
 
 All of the above are **isolated** tolerances: they apply when the stage is fed
 the oracle's own input. The accumulating pass at depth `N` uses
-`1.4e-2 * sqrt(N + 1)` instead.
+`1.4e-2 * sqrt(N + 1)` instead, and the logits, which sit one matmul past layer
+31, use `sqrt(bound(31)^2 + s_logits^2)`.
 
 The embedding lookup is the one exact comparison, and it is exact for a reason:
 no accumulation happens, so both sides perform the same f16 scale decode and the
@@ -621,6 +674,13 @@ before the next begins.
 6. one full transformer layer
 7. all 32 layers to `result_norm`, with the cumulative bound derived and the
    isolated pass added as the instrument that makes it honest
+8. Q6_K expansion for the unembedding, then the logits and their ranking
+
+Unit 8 was not in the original plan. It was forced by a fact about the file
+rather than chosen: `output.weight` is Q6_K, so unit 7 could reach
+`result_norm` and no further. Splitting it out rather than folding it into unit
+7 keeps the tolerance work and the new quantisation format in separate commits,
+which is what makes either reviewable.
 
 Units 1 through 5 are compared against the corresponding tensor for layer 0.
 Unit 6 is compared against `l_out-0`. Unit 7 is compared against `l_out-N` for

@@ -6,21 +6,21 @@
 //! carried forward and compounded. That is why the drift trend matters more
 //! than any single layer's agreement.
 
-use stride_gguf::{Gguf, GgufError, QTensor};
+use stride_gguf::{Gguf, GgufError, Q6KTensor};
 
-use crate::{ForwardError, Layer, LayerWeights, linear, rms_norm_rows};
+use crate::{ForwardError, Layer, LayerWeights, Unembedding, rms_norm_rows};
 
 /// The tensors outside the layer stack.
 pub struct ModelWeights<'a> {
     pub layers: Vec<LayerWeights<'a>>,
     pub output_norm: Vec<f32>,
-    /// The unembedding, when the kernel can read it.
+    /// The unembedding, when a reader here can decode it.
     ///
     /// In this file `output.weight` is Q6_K, the only tensor that is neither
-    /// q4_0 nor f32, and the kernel reads q4_0 and nothing else. It is carried
-    /// as an absence with the reason recorded rather than silently skipped, so
-    /// a caller cannot mistake a missing projection for one that ran.
-    pub output: Option<QTensor<'a>>,
+    /// q4_0 nor f32. It is still carried as an option rather than a bare
+    /// tensor: a file quantised some other way would land here, and an absence
+    /// with the reason recorded cannot be mistaken for a projection that ran.
+    pub output: Option<Q6KTensor<'a>>,
     /// The ggml type of `output.weight`, recorded whether or not it loaded.
     pub output_type: u32,
 }
@@ -34,8 +34,8 @@ impl<'a> ModelWeights<'a> {
         for index in 0..blocks {
             layers.push(LayerWeights::load(gguf, index)?);
         }
-        let (output, output_type) = match gguf.q4_0("output.weight") {
-            Ok(t) => (Some(t), stride_gguf::GGML_TYPE_Q4_0),
+        let (output, output_type) = match gguf.q6_k("output.weight") {
+            Ok(t) => (Some(t), stride_gguf::GGML_TYPE_Q6_K),
             Err(GgufError::TensorType { ggml_type, .. }) => (None, ggml_type),
             Err(e) => return Err(e),
         };
@@ -123,15 +123,33 @@ impl Model {
 
     /// Projects the final norm to vocabulary-width logits.
     ///
-    /// Separate from `forward` because the unembedding is the one weight the
-    /// q4_0 kernel cannot read in this file.
+    /// Separate from `forward` because the unembedding is the one weight that
+    /// does not go through the q4_0 kernel: it is Q6_K, and it has its own
+    /// path. Both widths come from the tensor's dims, and the vocabulary width
+    /// is then checked against the metadata rather than either being trusted
+    /// alone, because a transposed read agrees with neither.
     pub fn logits(&self, result_norm: &[f32], w: &ModelWeights) -> Result<Vec<f32>, ForwardError> {
-        let output = w.output.as_ref().ok_or(ForwardError::UnsupportedWeight {
+        let tensor = w.output.as_ref().ok_or(ForwardError::UnsupportedWeight {
             name: "output.weight",
             ggml_type: w.output_type,
         })?;
+        let unembed = Unembedding::new(Q6KTensor {
+            dims: tensor.dims.clone(),
+            blocks: tensor.blocks,
+        })?;
+        if unembed.hidden() != self.hidden {
+            return Err(ForwardError::UnembeddingWidth {
+                hidden: unembed.hidden(),
+            });
+        }
+        if unembed.vocab() != self.vocab {
+            return Err(ForwardError::OutputLen {
+                expected: self.vocab,
+                actual: unembed.vocab(),
+            });
+        }
         let mut logits = vec![0.0f32; (result_norm.len() / self.hidden) * self.vocab];
-        linear::project_rows(output, result_norm, self.hidden, self.vocab, &mut logits)?;
+        unembed.project_rows(result_norm, &mut logits)?;
         Ok(logits)
     }
 }

@@ -2,6 +2,12 @@
 //!
 //! Exposes q4_0 tensor bytes in the block layout `stride::q4_0` defines, so the
 //! reader and the kernel agree on the format by construction. See SPEC-GGUF.md.
+//!
+//! One tensor in a q4_0 Llama 3 file is not q4_0: `output.weight` is Q6_K, and
+//! it is exposed separately, in the layout `stride::q6_k` defines, through a
+//! distinct type. The two are not interchangeable at the type level, because
+//! handing either block layout to the other's reader produces a full buffer of
+//! plausible numbers.
 
 use std::fmt;
 use std::io;
@@ -10,11 +16,14 @@ use std::path::PathBuf;
 mod mmap;
 mod reader;
 
-pub use reader::{Gguf, I32Array, LlamaDims, QTensor, StrArray};
+pub use reader::{Gguf, I32Array, LlamaDims, Q6KTensor, QTensor, StrArray};
 
 /// ggml tensor type tags this reader distinguishes.
 pub const GGML_TYPE_F32: u32 = 0;
 pub const GGML_TYPE_Q4_0: u32 = 2;
+/// The unembedding's type. See SPEC-GGUF.md: this file is q4_0 throughout
+/// except for `output.weight`, which llama.cpp quantises to Q6_K.
+pub const GGML_TYPE_Q6_K: u32 = 14;
 
 /// The `general.file_type` value for a mostly-q4_0 file.
 pub const FILE_TYPE_Q4_0: u32 = 2;
@@ -43,9 +52,9 @@ pub enum GgufError {
     /// A key was present with the wrong value type.
     KeyType { key: &'static str, tag: u32 },
     MissingTensor { name: String },
-    /// A tensor asked for as q4_0 was a different ggml type.
-    TensorType { name: String, ggml_type: u32 },
-    /// A q4_0 tensor's element count is not a whole number of 32-weight blocks.
+    /// A tensor was asked for as one ggml type and stored as another.
+    TensorType { name: String, ggml_type: u32, expected: u32 },
+    /// A quantised tensor's element count is not a whole number of blocks.
     TensorShape { name: String, elements: u64 },
     /// A tensor's bytes run past the end of the tensor-data blob.
     TensorRange { name: String, end: usize, have: usize },
@@ -70,11 +79,14 @@ impl fmt::Display for GgufError {
             Self::MissingKey { key } => write!(f, "required metadata key {key} is absent"),
             Self::KeyType { key, tag } => write!(f, "metadata key {key} has wrong type tag {tag}"),
             Self::MissingTensor { name } => write!(f, "tensor {name:?} is not in the file"),
-            Self::TensorType { name, ggml_type } => {
-                write!(f, "tensor {name:?} is ggml type {ggml_type}, not q4_0")
+            Self::TensorType { name, ggml_type, expected } => {
+                write!(f, "tensor {name:?} is ggml type {ggml_type}, expected {expected}")
             }
             Self::TensorShape { name, elements } => {
-                write!(f, "tensor {name:?} has {elements} elements, not a multiple of 32")
+                write!(
+                    f,
+                    "tensor {name:?} has {elements} elements, not a whole number of blocks"
+                )
             }
             Self::TensorRange { name, end, have } => {
                 write!(f, "tensor {name:?} ends at {end}, past the {have}-byte file")
