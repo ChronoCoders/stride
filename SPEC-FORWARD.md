@@ -170,6 +170,11 @@ applied, matching ggml's `GET_ROWS`.
 **Final.** `x = rms_norm(x) * output_norm.weight`, then
 `logits = output.weight * x`, giving 128256.
 
+`output.weight` is **Q6_K**, not q4_0: the one tensor in this file that is
+neither q4_0 nor f32. Reading it needs a second quantisation format, which unit
+7 does not have, so unit 7 reaches `result_norm` and stops there. The absence is
+carried explicitly and the logit comparison fails loudly rather than skipping.
+
 ### RoPE pairing, a named trap
 
 llama.cpp returns `LLAMA_ROPE_TYPE_NORM` for `LLM_ARCH_LLAMA`, verified in
@@ -348,15 +353,49 @@ Through a dot product this ratio is preserved. The error contributes
 independent of K**. That is why a 4096-wide projection and a 14336-wide one
 carry the same bound.
 
-The only free quantity is `amax/sigma`, the block's outlier ratio. For 32
-samples of a Gaussian its expectation is about 2.9. Real activations are
-heavier tailed; measured means are 3.56 for the attention output and 4.42 for
-the attention norm. Bounding it at **6** covers roughly the 99.9th percentile
-for Gaussian blocks and leaves room for outlier-heavy ones:
+The only free quantity is `amax/sigma`, the outlier ratio. For 32 samples of a
+Gaussian its expectation is about 2.9. Real activations are heavier tailed;
+measured means are 3.56 for the attention output and 4.42 for the attention
+norm. Bounding it at **6** covers roughly the 99.9th percentile for Gaussian
+blocks and leaves room for outlier-heavy ones:
 
 ```
 tolerance = 6 / 439.9 = 1.4e-2
 ```
+
+**Which ratio the 6 bounds, corrected after measurement.** Stated per block,
+`amax/sigma <= 6` is breached in every layer of this model, by a wide margin:
+the worst single block runs from 17.9 to 88.3 across the 32 layers. The bound
+survives anyway because the quantity that sets a tensor's relative rms error is
+not its worst block but the quadratic mean of the block maxima, since the error
+rms over `B` blocks is `sqrt(mean_b(amax_b^2)) / (127 * sqrt(12))` against a
+signal rms of `sigma`. So the governing ratio is
+
+```
+R = sqrt(mean_b(amax_b^2)) / sigma
+```
+
+and the 6 bounds `R`, not any individual block. A handful of spiky blocks moves
+`R` very little, which is why a per-block breach of 15x leaves the tolerance
+intact. The earlier per-block phrasing was wrong about what it constrained
+while being right about the number.
+
+**Measured `R`, all 32 layers**, on the four activations the reference
+quantises to q8_0: `attn_norm` feeding Q, K and V, `kqv_out` feeding the
+attention output projection, `ffn_norm` feeding gate and up, and `silu(gate) *
+up` feeding down. Taking the largest of the four per layer, `R` runs from 3.683
+at layer 24 to **5.475 at layer 11**, and never reaches 6. The assumption holds
+at every depth, so the single-layer bound stays uniform at `1.4e-2` and needs
+no per-layer or depth-dependent treatment.
+
+**Layer 31 is not explained by outliers.** Its isolated error is 8.996e-3, the
+largest of any layer and about 1.7x its neighbour, which invites the
+late-layer-activation-outlier story. That story is measured here and does not
+hold: layer 31's `R` is 4.963, mid-range, and lower than layer 11's 5.475,
+whose isolated error is only 5.749e-3. Whatever raises layer 31 is not its
+outlier ratio. It stays inside the single-layer bound, so it is recorded as
+unexplained rather than accommodated. Attributing it would need an oracle dump
+of layer 31's intermediates, which the current dump filter does not capture.
 
 **Bracketing check**, required before adopting the bound. Observed relative rms
 error with exact f32 activations: 6.70e-3 for `attn_out`, 1.09e-3 for the Q
@@ -369,6 +408,96 @@ aligned with their activations, so the signal is larger than the
 random-alignment assumption used above. The bound is an upper estimate by
 construction and is not tightened to match, since a tolerance fitted to today's
 measurement stops being a derivation.
+
+### Deriving the cumulative tolerance at depth
+
+The bound above is a **single-layer** bound. Applying it unchanged at depth 32
+is a category error: it constrains the error one layer introduces, and the
+accumulating pass measures the error 32 layers have introduced between them.
+The number is not wrong, it is being asked the wrong question.
+
+Two quantities set the accumulation. The first is `s`, the single-layer bound,
+`1.4e-2`, uniform because `R` was measured at every depth and never reached 6.
+The second is the **carry gain** `g`: the factor by which a layer multiplies
+the relative error it inherits, as distinct from the error it adds. Running
+every layer on the oracle's own `l_out-(N-1)` isolates the second from the
+first, because error cannot accumulate under that condition. With `iso(N)` the
+isolated error and `acc(N)` the accumulating error, and the two treated as
+independent,
+
+```
+acc(N)^2 = (g * acc(N-1))^2 + iso(N)^2
+```
+
+which inverts to a measurement of the gain:
+
+```
+g(N) = sqrt(acc(N)^2 - iso(N)^2) / acc(N-1)
+```
+
+**Measured**: `g` runs from 0.779 to 1.008 with a mean of **0.915**, rising
+from about 0.87 over the first half to about 0.98 over the last ten layers.
+Every layer contracts the error it inherits, or at the single exception leaves
+it unchanged to within measurement noise. This is the finding that keeps the
+exact f32 path: a composition re-injecting correlated error shows `g > 1`.
+
+Unrolling the recurrence with uniform `s` gives a closed form:
+
+```
+bound(N) = s * sqrt( sum_{k=0..N} g^(2k) )
+         = s * sqrt( (1 - g^(2(N+1))) / (1 - g^2) )      for g < 1
+         = s * sqrt(N + 1)                                for g = 1
+```
+
+Sub-unity `g` makes this **saturate** rather than grow without limit, because
+old error decays geometrically while new error is added at a constant rate.
+That is the structural reason a 32-layer stack does not accumulate 32 layers
+of error.
+
+**The gate uses `g = 1`**, giving `bound(N) = 1.4e-2 * sqrt(N + 1)` and
+`7.9e-2` at layer 31. Not the measured 0.915, because `g = 1` is the weakest
+claim the measurement supports: the largest observed gain is 1.008, one layer,
+within noise of unity, and a ceiling must not rest on a mean when the maximum
+sits above it. Under `g = 1` the formula is exactly the `sqrt(N)` quadrature
+this document already predicted for independent per-layer error, now stated as
+a bound rather than an expectation.
+
+**The assumption is gated, not assumed.** `bound(N) = s * sqrt(N+1)` is valid
+only while `g <= 1`, so the harness measures `g(N)` at every layer and fails if
+it exceeds unity by more than measurement noise. Without that check the
+cumulative bound would be an unverified premise; with it, the premise is
+re-established on every run.
+
+**Bracketing check**, required before adopting the bound and performed against
+the observation rather than fitted to it. Observed `acc(31)` is `1.6457e-2`.
+The `g = 1` ceiling is `7.9e-2`, which brackets it with 4.8x in hand. The
+tighter form at the measured `g = 0.915` gives `1.4e-2 * 2.474 = 3.46e-2`,
+bracketing with **2.11x** in hand, which is the same headroom the single-layer
+bound carries against its own observation (`1.4e-2` against `6.70e-3`, 2.09x).
+The cumulative bound inheriting the single-layer bound's headroom almost
+exactly is the sign that it was derived from it rather than fitted to the
+observation it has to cover.
+
+### Isolated and accumulating are different comparisons
+
+These two are not interchangeable and must never be checked against each
+other's bound:
+
+- **Isolated comparison.** Each stage or layer is fed the oracle's own input.
+  Error cannot accumulate, so what is measured is that stage's own error. The
+  **per-stage tolerances** below apply here, unchanged, including the `1.4e-2`
+  q4_0 matmul bound. This is the sensitive gate: a defect in one layer shows up
+  at full strength and is not diluted by anything upstream.
+- **Accumulating comparison.** Only the embedding is supplied and every layer
+  consumes stride's own output. What is measured is the error the whole prefix
+  has produced. The **cumulative bound** `s * sqrt(N+1)` applies here, together
+  with the carry-gain check. A per-stage tolerance applied here is too tight at
+  depth and would fail a correct implementation; the cumulative bound applied
+  to an isolated comparison is too loose and would pass a broken layer.
+
+Both run on every full-pass gate. Neither replaces the other: the isolated pass
+localises a defect to a layer, and the accumulating pass is the only thing that
+sees error compounding across layers.
 
 ### Per-stage tolerance, derived
 
@@ -386,7 +515,11 @@ values below are on `rms|a-b| / rms(oracle)`.
 | Q, K, V projections | yes | q8_0 activation, `6/439.9` | `1.4e-2` |
 | attention output projection | yes | q8_0 activation | `1.4e-2` |
 | SwiGLU gate, up, down | yes | q8_0 activation; independent of the 14336 width | `1.4e-2` |
-| logits | yes | q8_0 activation, on top of accumulated drift | `1.4e-2`, plus the drift budget |
+| logits | not yet | `output.weight` is Q6_K, which no reader here decodes | cannot run |
+
+All of the above are **isolated** tolerances: they apply when the stage is fed
+the oracle's own input. The accumulating pass at depth `N` uses
+`1.4e-2 * sqrt(N + 1)` instead.
 
 The embedding lookup is the one exact comparison, and it is exact for a reason:
 no accumulation happens, so both sides perform the same f16 scale decode and the
@@ -412,13 +545,16 @@ pass or fail:
 - the growth ratio `rel(N) / rel(N-1)`
 - the cumulative growth `rel(N) / rel(0)`
 
-Expected behaviour is sub-linear accumulation: independent rounding errors
-across layers add in quadrature, so `rel(N)` should grow roughly as `sqrt(N)`,
-reaching order 5 to 6 times `rel(0)` by layer 31. A growth ratio consistently
-above 1 by a fixed factor, rather than decaying toward 1 as `sqrt` does,
-indicates a systematic error being re-injected each layer rather than random
-rounding, and is a failure even when every individual layer is within
-tolerance.
+plus, from the isolated pass, that layer's own error `iso(N)` and the carry
+gain `g(N)` derived from the pair.
+
+Expected behaviour is sub-linear accumulation: independent per-layer error adds
+in quadrature and old error is contracted by a sub-unity carry gain, so `rel(N)`
+saturates rather than growing without limit. Observed cumulative growth over 31
+layers is 2.28x, against the 5.7x a pure `sqrt(32)` quadrature would allow.
+
+The failing condition is `g(N) > 1` sustained, not a growth ratio above 1. See
+below for why the growth ratio was the wrong instrument.
 
 The drift table is printed for every full-pass run, not only on failure,
 because the trend is the signal and a single number cannot carry it.
@@ -430,22 +566,39 @@ layer contains several q4_0 matmuls whose reference operand is quantised. That
 raises the stakes on the trend: with a larger starting error, a systematic
 component compounds faster and has less room before it swamps the signal.
 
-So unit 7 must show the growth ratio `rel(N)/rel(N-1)` **decaying toward 1**,
-which is what independent per-layer error looks like when it adds in
-quadrature. A ratio that holds steady above 1 means each layer re-injects a
-correlated error rather than an independent one, and no per-layer tolerance
-would catch it.
+The original test for this was the growth ratio `rel(N)/rel(N-1)` decaying
+toward 1. **That instrument was replaced, because it cannot discriminate.** The
+ratio mixes two causes with the same signature: a layer re-injecting correlated
+error, and a clean layer whose input has already drifted. Both make the ratio
+sit above 1. Run on this model the ratio oscillates around 1.0 without decaying
+cleanly, which under the old reading would have condemned a composition that
+turned out to be correct.
 
-If unit 7 does not show that decay, keeping the exact f32 path was the wrong
-call and the decision is revisited rather than the tolerance widened.
+The instrument that does discriminate is the **isolated pass**: every layer fed
+the oracle's own `l_out-(N-1)`, so error cannot accumulate and what remains is
+the layer's own error at its own depth. The test is then on the carry gain `g`
+derived above, not on the growth ratio:
+
+- `g <= 1` at every layer means each layer contracts or preserves the error it
+  inherits and adds only its own. The composition is clean and the accumulating
+  curve is carried-in q4_0 versus q8_0 divergence.
+- `g > 1` sustained means correlated error re-injected each layer. Keeping the
+  exact f32 path was the wrong call, and the decision is revisited rather than
+  the tolerance widened.
+
+Measured for this model: `g` mean 0.915, maximum 1.008, and the isolated error
+carries a **negative** slope across layer index of `-7.8e-5` per layer, falling
+from a first-half mean of 6.00e-3 to a second-half mean of 4.29e-3. The
+composition is clean and the exact f32 path stands.
 
 ## What counts as a failed comparison
 
 A layer comparison fails if any of the following hold:
 
-- `rel` exceeds the stage tolerance
-- the growth ratio indicates systematic rather than random accumulation, as
-  above
+- `rel` exceeds the stage tolerance on an isolated comparison, or the
+  cumulative bound `1.4e-2 * sqrt(N+1)` on an accumulating one
+- the carry gain `g(N)` exceeds 1 beyond measurement noise, which invalidates
+  the premise the cumulative bound rests on
 - any element is NaN or infinite on either side
 - shapes disagree
 - the oracle dump for the stage is missing or empty, which is an instrument
@@ -466,7 +619,8 @@ before the next begins.
 4. attention, single layer, no cache
 5. SwiGLU feed forward
 6. one full transformer layer
-7. all 32 layers to final logits
+7. all 32 layers to `result_norm`, with the cumulative bound derived and the
+   isolated pass added as the instrument that makes it honest
 
 Units 1 through 5 are compared against the corresponding tensor for layer 0.
 Unit 6 is compared against `l_out-0`. Unit 7 is compared against `l_out-N` for

@@ -9,6 +9,7 @@ pub mod attention;
 pub mod embed;
 pub mod ffn;
 pub mod layer;
+pub mod model;
 pub mod linear;
 pub mod rmsnorm;
 pub mod rope;
@@ -17,6 +18,7 @@ pub use attention::{Attention, causal_mask, softmax};
 pub use embed::Embedding;
 pub use ffn::{FeedForward, silu, swiglu};
 pub use layer::{Layer, LayerTrace, LayerWeights};
+pub use model::{Model, ModelTrace, ModelWeights};
 pub use linear::{project, project_rows};
 pub use rmsnorm::{rms_norm, rms_norm_rows, rms_scale};
 pub use rope::Rope;
@@ -56,6 +58,8 @@ pub enum ForwardError {
     ProjectionRank { rank: usize },
     /// Feed-forward widths are unusable.
     FfnShape { hidden: usize, intermediate: usize },
+    /// A weight the q4_0 kernel cannot read.
+    UnsupportedWeight { name: &'static str, ggml_type: u32 },
     /// The GEMV kernel rejected the call.
     Gemv(stride::GemvError),
 }
@@ -110,6 +114,10 @@ impl fmt::Display for ForwardError {
             Self::FfnShape { hidden, intermediate } => {
                 write!(f, "feed-forward widths are unusable: {hidden} and {intermediate}")
             }
+            Self::UnsupportedWeight { name, ggml_type } => write!(
+                f,
+                "{name} is ggml type {ggml_type}, which the q4_0 kernel cannot read"
+            ),
             Self::Gemv(e) => write!(f, "{e}"),
         }
     }

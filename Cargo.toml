@@ -10,3 +10,14 @@ edition = "2024"
 # edition 2024 alone would need only 1.85.
 rust-version = "1.88"
 authors = ["ChronoCoders <altug@bytus.io>"]
+
+# Tests run the real model, and a full 32 layer pass is billions of multiply
+# accumulates. Rust does not enable fast math, so floating point operation
+# order and results are identical at any optimisation level; this changes how
+# long the suite takes and nothing about what it computes. The bit-identity
+# gate passing under this profile is the check on that claim.
+[profile.test]
+opt-level = 2
+
+[profile.dev]
+opt-level = 2
