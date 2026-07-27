@@ -30,6 +30,7 @@ pub use rmsnorm::{rms_norm, rms_norm_rows, rms_scale};
 pub use rope::Rope;
 pub use sample::{Config as SampleConfig, Rng, SampleError, Sampler, argmax};
 pub use unembed::Unembedding;
+pub use stride_gguf::Q6KTensor;
 
 /// Why a forward-pass operation was rejected.
 #[derive(Debug, PartialEq)]

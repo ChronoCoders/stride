@@ -72,9 +72,10 @@ The model is Llama 3 8B *Instruct* and the GGUF does carry a
 - The template is a Jinja program. Rendering it needs a template engine, which
   means either a dependency, which is forbidden, or a hand-rolled subset that
   would be a fresh source of silent divergence for no gain at this step.
-- The oracle comparison has to use the same form. `llama-cli` in
-  non-conversation mode does raw completion, so raw is the form both sides can
-  agree on without either simulating the other.
+- The oracle comparison has to use the same form. `llama-completion -no-cnv`
+  does raw completion, so raw is the form both sides can agree on without
+  either simulating the other. See the oracle section below: the binary and
+  that flag are both load bearing.
 
 BOS **is** prepended, because `encode(text, add_bos = true)` is what the
 tokenizer does and what llama.cpp does by default. So the sequence is
@@ -129,11 +130,87 @@ sequence at once, byte for byte.** That is the only check that catches a
 dropped pending byte, which otherwise loses one character somewhere in a long
 completion and looks like a typo.
 
+## The oracle, and a second patch to llama.cpp
+
+The oracle binary is **`llama-completion`**, not `llama-cli`. That distinction
+cost two failed attempts and is recorded because the trees differ:
+
+- **`llama-cli`** in this tree is a *chat front-end*, built from `tools/cli/`
+  and linking `llama-server-impl`. It runs interactively, applies the Llama 3
+  chat template, and does not link the file patched below. Used by mistake it
+  produces a chat-formatted answer while looking like a completion, which is
+  precisely the prompt-form mismatch this document warns about.
+- **`llama-completion`** is the raw-completion tool, built from
+  `tools/completion/completion.cpp`. This is the one to patch and the one to
+  run.
+
+It prints text, not token ids, so exact id-sequence equality needs one more
+patch. It lives outside the stride repo, in the llama.cpp checkout, alongside
+the `eval-callback` patch SPEC-FORWARD.md records.
+
+Base: `github.com/ggml-org/llama.cpp` at commit
+`555881ebc8b0fc0402b30e09258a32a7bfd13c52`, the same commit step 4 pinned.
+
+**Edit**, file `tools/completion/completion.cpp`. Note the path: this tool was
+`examples/main/main.cpp` in older trees and moved, so a reader following the
+old path will not find it. At the sampling site, immediately after
+
+```cpp
+const llama_token id = common_sampler_sample(smpl, ctx, -1);
+```
+
+and before `common_sampler_accept`, insert:
+
+```cpp
+if (std::getenv("STRIDE_DUMP_IDS")) {
+    fprintf(stderr, "STRIDE_ID %d\n", (int) id);
+}
+```
+
+Behind an environment guard and writing to stderr, so an unset variable leaves
+both the sampling and the normal stdout output byte-identical to the stock
+build. Nothing about the model, the sampler or the graph is touched: this reads
+a value that already exists and prints it.
+
+Build:
+
+```
+cmake --build build --target llama-completion -j2
+```
+
+Run, greedy:
+
+```
+STRIDE_DUMP_IDS=1 ./build/bin/llama-completion \
+  -m ~/models/Meta-Llama-3-8B-Instruct-Q4_0.gguf \
+  -p "<the prompt>" -n <count> --temp 0 -no-cnv -t 2 --no-warmup
+```
+
+`--temp 0` is greedy, so no seed is involved and the run is deterministic.
+
+**`-no-cnv` is load bearing, not incidental.** `llama-completion` defaults to
+conversation mode and applies the chat template without it. Omitting it yields
+`user\n\nThe capital of France isassistant\n\nParis!` rather than a
+completion: a different prompt, a different answer, and nothing in the output
+announcing that the form changed. Both failures seen while building this gate
+were of exactly this kind, and neither was a defect in stride.
+
+**Patch verification**, before any dump is trusted:
+
+- with `STRIDE_DUMP_IDS` unset, no `STRIDE_ID` line appears and stdout matches
+  the stock build
+- with it set, exactly one `STRIDE_ID` line appears per generated token, and
+  the count matches `-n`
+- the ids decode, through llama.cpp's own tokenizer, to the text llama-cli
+  printed
+
+A dump taken from an unverified build of this patch is not evidence.
+
 ## The gate
 
 - **Greedy matches llama.cpp**, exact id-sequence equality for a stated number
   of tokens, on the same prompt and the same model, against ids frozen from
-  `llama-cli` under recorded flags. Not "looks like English".
+  `llama-cli` under the flags recorded above. Not "looks like English".
 - **Reproducibility**: same seed, prompt and settings give identical output
   across runs.
 - **Zero allocation in the decode loop**, measured with the thread-local
@@ -163,6 +240,30 @@ here with the property that makes it equivalent.
 - last-position logits taken from the wrong row
 - sampled token not appended before the next step
 - cache not advanced on the generated token
+
+### Findings from the campaign
+
+**"Last-position logits from the wrong row" is unreachable by construction.**
+The decoder holds exactly one row of `result_norm`, the row for the position it
+just stepped, so there is no other row to take. It is recorded here rather than
+dropped from the list, so a reader comparing the list against the campaign does
+not conclude it was skipped.
+
+**"EOS emitted as text" survived the first campaign, and that was a real gap,
+not an equivalent mutant.** The greedy reference sequence contains no EOS, so
+the assertion that EOS never appears in the emitted ids passed vacuously and
+the whole EOS path went unexercised: removing the guard changed nothing
+observable because the branch was never reached.
+
+The fix is a test that reaches a genuine EOS, by wrapping the prompt in Llama
+3's chat markers, which the tokenizer emits atomically. It asserts that EOS was
+actually reached, so it cannot quietly go vacuous again, and that the position
+does not advance on the EOS step, which is what distinguishes "returned without
+being fed back" from "fed back and then not printed".
+
+The general lesson, worth more than the specific fix: an assertion that a value
+never appears proves nothing unless the test also establishes that the value
+could have appeared.
 
 ## The CLI
 

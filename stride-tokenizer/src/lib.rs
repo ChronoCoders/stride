@@ -248,20 +248,31 @@ impl Tokenizer {
         Ok(())
     }
 
+    /// Appends one token's raw bytes to `out`.
+    ///
+    /// Deliberately not UTF-8 validated: a single token can hold a partial
+    /// multi-byte character, and incremental detokenisation has to see the
+    /// bytes to know when a character is complete. `decode` is this plus the
+    /// validation, so the two cannot disagree about what a token's bytes are.
+    pub fn token_bytes_into(&self, id: u32, out: &mut Vec<u8>) -> Result<(), TokenizerError> {
+        let tok = self
+            .id_to_token
+            .get(id as usize)
+            .ok_or(TokenizerError::IdOutOfRange { id })?;
+        for c in tok.chars() {
+            match unicode::byte_of(c) {
+                Some(b) => out.push(b),
+                None => return Err(TokenizerError::UndecodableToken { id, ch: c }),
+            }
+        }
+        Ok(())
+    }
+
     /// Decodes token ids to text. Lossless: `decode(encode(t, false)) == t`.
     pub fn decode(&self, ids: &[u32]) -> Result<String, TokenizerError> {
         let mut bytes = Vec::new();
         for &id in ids {
-            let tok = self
-                .id_to_token
-                .get(id as usize)
-                .ok_or(TokenizerError::IdOutOfRange { id })?;
-            for c in tok.chars() {
-                match unicode::byte_of(c) {
-                    Some(b) => bytes.push(b),
-                    None => return Err(TokenizerError::UndecodableToken { id, ch: c }),
-                }
-            }
+            self.token_bytes_into(id, &mut bytes)?;
         }
         String::from_utf8(bytes).map_err(|_| TokenizerError::NotUtf8)
     }
