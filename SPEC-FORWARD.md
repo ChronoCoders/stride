@@ -265,9 +265,23 @@ Dumps must be taken with:
 Flash attention fuses the whole of attention into one node, leaving no score or
 softmax tensor to compare against. The default f16 KV cache feeds attention K
 and V rounded to f16, which disagrees with the f32 compute path this document
-specifies by far more than any tolerance here. Both flags affect only the
-attention path, so references frozen for the embedding, the norms, and RoPE
-remain valid.
+specifies by far more than any tolerance here.
+
+**Every reference must come from a dump taken with these flags, and dumps taken
+with different flags must never be mixed.** An earlier version of this section
+claimed the flags affect only the attention path. That is too broad and was
+wrong. Only tensors strictly upstream of attention are unaffected: `embd`,
+`norm-N` and `attn_norm-N` on the attention side, and Q and K before and after
+RoPE. Everything from `kqv_out-N` onward is downstream and does change:
+`attn_out`, `ffn_inp`, `ffn_norm`, `ffn_out`, `l_out`, and therefore
+`result_norm` and the logits.
+
+Measured, a dump without the flags disagrees with one taken with them by 5.2e-4
+relative rms on `ffn_norm-0` and 5.6e-4 on `ffn_inp-0`. That is small next to
+the q4_0 matmul tolerance and would not have failed a gate, which is exactly why
+it has to be stated: feeding a stage an input from a differently configured dump
+quietly adds error the tolerance then absorbs, and the comparison stops being
+clean without ever failing.
 
 ### The metric
 
