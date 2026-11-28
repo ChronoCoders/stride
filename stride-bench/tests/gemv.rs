@@ -212,13 +212,17 @@ fn timed_runs_is_fifty() {
 
 #[test]
 fn time_call_measures_the_closure_not_an_empty_region() {
-    // Work large enough that a correctly-placed timer reads far above the bound
-    // while a timer moved off the call reads essentially zero. The margin is
-    // hundreds-fold, so a loaded machine does not make this flaky.
+    // Each loop value goes through `black_box`. Wrapping only the bound or only
+    // the result is not enough: at opt-level 2 the compiler still derives the
+    // closed form of the sum and the timed region is empty. Measured on this box
+    // with `cargo test -p stride-bench --test gemv time_call_measures --
+    // --nocapture` and a temporary print of `elapsed`: 36.9 to 38.7 ms over six
+    // runs, 106 to 143 ms with four busy loops running. The bound below is 100
+    // microseconds, about 370 times under the quiet reading.
     let (sum, elapsed) = time_call(|| {
         let mut acc = 0u64;
         for i in 0..50_000_000u64 {
-            acc = acc.wrapping_add(i);
+            acc = acc.wrapping_add(std::hint::black_box(i));
         }
         std::hint::black_box(acc)
     });
