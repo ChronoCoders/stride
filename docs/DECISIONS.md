@@ -71,3 +71,59 @@ Rejected: `#![deny(unsafe_code)]` in every crate, which is what the audit report
 proposed.
 Why: `forbid` is the stronger setting where it can be used, and it stays
 all-or-nothing only for the two crates that genuinely need unsafe.
+
+## 2026-11-28, build decisions made earlier and recorded now
+
+These four were made while the code was written and lived only in a commit
+message or a code comment. The date in each heading is when it was decided.
+
+### 7. Cargo.lock is committed (2026-07-23, commit 90f8a00)
+
+Decided: `Cargo.lock` is tracked, so the measurement box builds from pinned
+inputs.
+
+Rejected: leaving `Cargo.lock` untracked and letting each machine resolve its
+own versions.
+Why: a measurement taken on one build must be reproducible on another. Today the
+lock lists only the eight workspace crates, so it pins no external version yet.
+It starts to matter the day a dependency is added.
+
+### 8. Minimum supported Rust version is 1.88 (2026-07-25, commit ea034e7)
+
+Decided: `rust-version = "1.88"` in the workspace manifest. It was checked, not
+assumed. 1.88 builds the workspace, and 1.87 fails on `slice_as_chunks`
+(E0658). Let-chains in `if let ... &&` also need 1.88.
+
+Rejected: 1.85, the lowest version edition 2024 alone would allow, and leaving
+the field unset.
+Why: 1.85 would promise support that the code does not have. An unset field
+lets an old compiler fail with a feature error instead of a clear version
+message. The pinned toolchain file is a separate matter and is still to come
+under finding H3.
+
+### 9. opt-level 2 for the test and dev profiles (2026-07-26, commit 2812b6c)
+
+Decided: `[profile.test]` and `[profile.dev]` both set `opt-level = 2`. The tests
+run the real model, and a full 32 layer pass is billions of multiply
+accumulates. Rust does not enable fast math, so the order of floating point
+operations and the results are the same at any optimisation level. The
+bit-identity gate passing under this profile is the check on that claim.
+
+Rejected: the default opt-level 0 for tests.
+Why: the real-model gates take far too long unoptimised. The cost is that the
+compiler can fold a test's own loop to a constant. That is how
+`time_call_measures_the_closure_not_an_empty_region` stopped guarding anything,
+which decision 1 covers.
+
+### 10. Allocation counters are thread-local (2026-07-27, commit 9e2cad8)
+
+Decided: the counting allocator in each gate that asserts "allocates nothing"
+keeps its counter in a per-thread `Cell`, with a `const` initialiser and no
+destructor so that touching it cannot allocate or recurse. This is used in
+`cache_gate`, `sample_gate`, `generate_gate` and `latency_gate`.
+
+Rejected: one process-wide counter.
+Why: cargo runs tests in parallel, so a global counter also counts allocations
+made by other tests on their own threads. A global version reported an
+allocation for a sampler that makes none, and only on some schedules, so the
+gate's result depended on timing and not on the code.
