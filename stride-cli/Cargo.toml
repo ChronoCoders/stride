@@ -11,6 +11,9 @@ stride-generate = { path = "../stride-generate" }
 stride-gguf = { path = "../stride-gguf" }
 stride-tokenizer = { path = "../stride-tokenizer" }
 
+[dev-dependencies]
+stride-serve = { path = "../stride-serve" }
+
 [[bin]]
 name = "stride"
 path = "src/main.rs"

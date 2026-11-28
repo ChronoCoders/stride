@@ -16,6 +16,7 @@ dependencies = [
  "stride-forward",
  "stride-generate",
  "stride-gguf",
+ "stride-serve",
  "stride-tokenizer",
 ]
 

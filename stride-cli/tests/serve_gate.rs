@@ -9,7 +9,7 @@
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
 use std::thread;
@@ -20,22 +20,6 @@ use stride_tokenizer::Tokenizer;
 
 const PROMPT: &str = "The capital of France is";
 const MAX_TOKENS: usize = 2;
-
-/// The CLI binary, which lives beside this test executable in the target
-/// directory. `CARGO_BIN_EXE_` is only set for binaries of the same package.
-fn cli_binary() -> PathBuf {
-    let mut p = std::env::current_exe().expect("test executable path");
-    p.pop();
-    if p.file_name().is_some_and(|n| n == "deps") {
-        p.pop();
-    }
-    p.push("stride");
-    assert!(
-        p.exists(),
-        "the stride binary is not at {p:?}; build the workspace before this gate"
-    );
-    p
-}
 
 fn model_path() -> String {
     match std::env::var("STRIDE_GGUF") {
@@ -345,7 +329,7 @@ fn http_output_equals_cli_output_byte_for_byte() {
     let http = content_of(body_of(&response));
     handle.join().expect("server thread");
 
-    let cli = Command::new(cli_binary())
+    let cli = Command::new(env!("CARGO_BIN_EXE_stride"))
         .args([
             "run",
             "--model",
