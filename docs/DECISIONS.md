@@ -366,3 +366,36 @@ Rejected: models of other architectures.
 Why: Qwen2.5 is refused by the architecture check, and the Mistral 7B and
 Llama 3.1 8B models have no plain Q4_0 file, so the only candidates that load
 are the Llama 3.2 pair.
+
+## 2026-11-29, coding-style adapters
+
+### 27. Coding-style adapters
+
+Goal: teach the models the owner's coding style and rules: no unwrap outside
+tests, the comments policy, naming and error messages.
+
+Decided:
+
+- Training happens outside stride, on a rented GPU the owner controls, with
+  existing tools. No hosted fine-tuning service is used. The training data never
+  leaves that machine.
+- The data is the owner's own repositories, with the local tool instruction
+  files and their directories and equivalents removed before training.
+- Each adapter is merged into its base model's weights and converted to a q4_0
+  GGUF, so stride runs it unchanged. stride gains no adapter loading.
+- Each of the three tiers gets its own adapter, since an adapter is bound to the
+  base model it was trained on.
+- Each adapter is measured on a held-out set of the owner's code that was not
+  used in training, comparing the model's output before and after. No claim that
+  a model learned the style is made without that measurement.
+- Order: after the audit and after the three model-tier engine units (entry 26).
+
+Rejected: loading adapters at runtime in stride.
+Why: one merged model per tier needs no switching, and runtime loading would be
+a new layer nobody asked for.
+
+Rejected: training inside stride.
+Why: stride has no backward pass or optimizer, and an 8B model is not practical
+to train on a CPU.
+
+Style can be taught by a merged adapter with no engine change.
