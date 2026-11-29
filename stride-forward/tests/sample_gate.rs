@@ -369,7 +369,7 @@ fn the_empirical_distribution_matches_the_softmax() {
              off by {delta:.6} with a 4-sigma window of {window:.6}"
         );
     }
-    eprintln!("worst deviation: {:.3} of the window", worst);
+    eprintln!("worst deviation: {worst:.3} of the window");
 
     // Every token must actually have been drawn, or a zero count would sit
     // inside the window for a small enough p and prove nothing.
