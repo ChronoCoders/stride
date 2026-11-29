@@ -5,8 +5,9 @@
 //! saying so is better than implying a concurrency that does not exist.
 //!
 //! The timer inside the generator wraps model work only, so serialisation and
-//! socket writes here cannot inflate the per-token figure. That is what lets
-//! the HTTP path and the CLI report the same latency for the same work.
+//! socket writes here cannot inflate the per-token figure. Latency is reported
+//! by `stride run` alone, on stderr. This layer reports none, because the
+//! response schema has no field for it.
 
 pub mod http;
 pub mod json;

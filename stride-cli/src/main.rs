@@ -1,4 +1,4 @@
-//! `stride run --model <path> --prompt <text>`.
+//! `stride run --model <path> --prompt <text>` and `stride serve --model <path>`.
 //!
 //! The library does the work. This parses arguments and writes output, and is
 //! the only place in the project that writes to stdout.
@@ -11,12 +11,15 @@
 
 use std::fmt;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::slice::Iter;
 
 use stride_forward::SampleConfig;
 use stride_generate::{Detokenizer, Generator};
 use stride_gguf::Gguf;
+use stride_serve::Server;
 use stride_tokenizer::Tokenizer;
 
 const USAGE: &str = "\
@@ -25,7 +28,15 @@ stride run --model <path> --prompt <text>
            [--top-k <usize>] [--top-p <f32>] [--max-tokens <usize>]
 
 Defaults: --seed 0, --temperature 0 (greedy), --top-k 0 (off),
-          --top-p 1.0 (off), --max-tokens 128";
+          --top-p 1.0 (off), --max-tokens 128
+
+stride serve --model <path>
+             [--port <u16>] [--host <ip>] [--auth-token <text>]
+
+Defaults: --port 8080, --host 127.0.0.1 (a non-loopback host needs
+          --auth-token), no token";
+
+const DEFAULT_PORT: u16 = 8080;
 
 #[derive(Debug)]
 enum CliError {
@@ -52,7 +63,19 @@ impl fmt::Display for CliError {
     }
 }
 
-struct Args {
+enum Command {
+    Run(RunArgs),
+    Serve(ServeArgs),
+}
+
+struct ServeArgs {
+    model: PathBuf,
+    port: u16,
+    host: IpAddr,
+    auth_token: Option<String>,
+}
+
+struct RunArgs {
     model: PathBuf,
     prompt: String,
     seed: u64,
@@ -62,14 +85,73 @@ struct Args {
     max_tokens: usize,
 }
 
-fn parse(argv: &[String]) -> Result<Args, CliError> {
+// Every flag takes exactly one following value. Taking it here, once, means a
+// missing value is reported rather than swallowing the next flag as if it were
+// data.
+macro_rules! value {
+    ($it:ident, $flag:literal) => {
+        $it.next().ok_or(CliError::MissingValue($flag))?
+    };
+}
+
+macro_rules! parsed {
+    ($it:ident, $flag:literal) => {{
+        let raw = value!($it, $flag);
+        raw.parse().map_err(|_| CliError::BadValue {
+            flag: $flag,
+            value: raw.clone(),
+        })?
+    }};
+}
+
+fn parse(argv: &[String]) -> Result<Command, CliError> {
     let mut it = argv.iter();
     match it.next().map(String::as_str) {
-        None => return Err(CliError::NoCommand),
-        Some("run") => {}
-        Some(other) => return Err(CliError::UnknownCommand(other.to_owned())),
+        None => Err(CliError::NoCommand),
+        Some("run") => parse_run(&mut it).map(Command::Run),
+        Some("serve") => parse_serve(&mut it).map(Command::Serve),
+        Some(other) => Err(CliError::UnknownCommand(other.to_owned())),
+    }
+}
+
+fn parse_serve(it: &mut Iter<'_, String>) -> Result<ServeArgs, CliError> {
+    let mut model = None;
+    let mut port = DEFAULT_PORT;
+    let mut host = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let mut auth_token = None;
+
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--model" => model = Some(PathBuf::from(value!(it, "--model"))),
+            "--port" => port = parsed!(it, "--port"),
+            "--host" => host = parsed!(it, "--host"),
+            "--auth-token" => {
+                let token = value!(it, "--auth-token");
+                // An empty token would start a server that rejects every request.
+                if token.is_empty() {
+                    return Err(CliError::BadValue {
+                        flag: "--auth-token",
+                        value: token.clone(),
+                    });
+                }
+                auth_token = Some(token.clone());
+            }
+            other if other.starts_with('-') => {
+                return Err(CliError::UnknownFlag(other.to_owned()));
+            }
+            other => return Err(CliError::Positional(other.to_owned())),
+        }
     }
 
+    Ok(ServeArgs {
+        model: model.ok_or(CliError::Required("--model"))?,
+        port,
+        host,
+        auth_token,
+    })
+}
+
+fn parse_run(it: &mut Iter<'_, String>) -> Result<RunArgs, CliError> {
     let (mut model, mut prompt) = (None, None);
     let mut seed = 0u64;
     let mut temperature = 0.0f32;
@@ -78,31 +160,14 @@ fn parse(argv: &[String]) -> Result<Args, CliError> {
     let mut max_tokens = 128usize;
 
     while let Some(arg) = it.next() {
-        // Every flag takes exactly one following value. Taking it here, once,
-        // means a missing value is reported rather than swallowing the next
-        // flag as if it were data.
-        macro_rules! value {
-            ($flag:literal) => {
-                it.next().ok_or(CliError::MissingValue($flag))?
-            };
-        }
-        macro_rules! parsed {
-            ($flag:literal) => {{
-                let raw = value!($flag);
-                raw.parse().map_err(|_| CliError::BadValue {
-                    flag: $flag,
-                    value: raw.clone(),
-                })?
-            }};
-        }
         match arg.as_str() {
-            "--model" => model = Some(PathBuf::from(value!("--model"))),
-            "--prompt" => prompt = Some(value!("--prompt").clone()),
-            "--seed" => seed = parsed!("--seed"),
-            "--temperature" => temperature = parsed!("--temperature"),
-            "--top-k" => top_k = parsed!("--top-k"),
-            "--top-p" => top_p = parsed!("--top-p"),
-            "--max-tokens" => max_tokens = parsed!("--max-tokens"),
+            "--model" => model = Some(PathBuf::from(value!(it, "--model"))),
+            "--prompt" => prompt = Some(value!(it, "--prompt").clone()),
+            "--seed" => seed = parsed!(it, "--seed"),
+            "--temperature" => temperature = parsed!(it, "--temperature"),
+            "--top-k" => top_k = parsed!(it, "--top-k"),
+            "--top-p" => top_p = parsed!(it, "--top-p"),
+            "--max-tokens" => max_tokens = parsed!(it, "--max-tokens"),
             other if other.starts_with('-') => {
                 return Err(CliError::UnknownFlag(other.to_owned()));
             }
@@ -110,7 +175,7 @@ fn parse(argv: &[String]) -> Result<Args, CliError> {
         }
     }
 
-    Ok(Args {
+    Ok(RunArgs {
         model: model.ok_or(CliError::Required("--model"))?,
         prompt: prompt.ok_or(CliError::Required("--prompt"))?,
         seed,
@@ -121,7 +186,7 @@ fn parse(argv: &[String]) -> Result<Args, CliError> {
     })
 }
 
-fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+fn run(args: &RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     let gguf = Gguf::open(&args.model).map_err(|e| e.to_string())?;
     let tokenizer = Tokenizer::load(&gguf).map_err(|e| e.to_string())?;
 
@@ -164,20 +229,75 @@ fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Binds before loading the model, so a policy error or a busy port is reported
+/// at once and not after the model has loaded.
+fn serve(args: ServeArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let server = Server::bind(args.host, args.port, args.auth_token).map_err(|e| e.to_string())?;
+    let gguf = Gguf::open(&args.model).map_err(|e| e.to_string())?;
+    let tokenizer = Tokenizer::load(&gguf).map_err(|e| e.to_string())?;
+    server.serve(&gguf, &tokenizer, None)?;
+    Ok(())
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let args = match parse(&argv) {
-        Ok(a) => a,
+    let command = match parse(&argv) {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("stride: {e}\n\n{USAGE}");
             return ExitCode::FAILURE;
         }
     };
-    match run(&args) {
+    let outcome = match command {
+        Command::Run(args) => run(&args),
+        Command::Serve(args) => serve(args),
+    };
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("stride: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn serve_args(argv: &[&str]) -> ServeArgs {
+        let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
+        match parse(&argv) {
+            Ok(Command::Serve(a)) => a,
+            Ok(Command::Run(_)) => panic!("parsed as run"),
+            Err(e) => panic!("rejected: {e}"),
+        }
+    }
+
+    #[test]
+    fn serve_defaults_are_port_8080_loopback_and_no_token() {
+        let a = serve_args(&["serve", "--model", "m.gguf"]);
+        assert_eq!(a.port, 8080);
+        assert_eq!(a.host, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        assert_eq!(a.auth_token, None);
+        assert_eq!(a.model, PathBuf::from("m.gguf"));
+    }
+
+    #[test]
+    fn serve_takes_every_flag() {
+        let a = serve_args(&[
+            "serve",
+            "--model",
+            "m.gguf",
+            "--port",
+            "9001",
+            "--host",
+            "::1",
+            "--auth-token",
+            "t",
+        ]);
+        assert_eq!(a.port, 9001);
+        assert_eq!(a.host, "::1".parse::<IpAddr>().unwrap());
+        assert_eq!(a.auth_token.as_deref(), Some("t"));
     }
 }
