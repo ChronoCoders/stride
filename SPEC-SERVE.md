@@ -59,6 +59,26 @@ interpolation is not used: it invents values that were never observed, and at
 these sample counts it would mostly interpolate between two adjacent
 measurements for no gain.
 
+### Where latency is reported
+
+Latency is reported by `stride run` only, after generation, on stderr. stdout
+stays the generated text alone, so the CLI versus HTTP byte-equality gate keeps
+comparing like with like. Prefill and decode are reported separately, as two
+lines of `key=value` pairs, all in nanoseconds:
+
+```
+latency prefill_ns=<n>
+latency decode count=<n> min_ns=<n> median_ns=<n> p95_ns=<n> p99_ns=<n> max_ns=<n> spread_ns=<n>
+```
+
+When the model ends the sequence before any decode sample exists, the second
+line is `latency decode count=0` and the exit status is still zero. The
+generation succeeded, and an empty decode regime is a fact about the run, not a
+failure.
+
+The HTTP path does not report latency. The OpenAI response schema has no field
+for it, and a non-standard field would be a layer nobody asked for.
+
 ### No allocation
 
 Every buffer is reserved when the recorder is constructed: the per-token sample
@@ -121,6 +141,30 @@ exist. The engine holds one `Generator` with one KV cache reserved up front;
 serving two generations at once would need two caches or a scheduler, and
 neither is in this unit. A second client connecting while a generation is in
 flight waits in the listener backlog.
+
+### The serve command
+
+The server is started by `stride serve --model <path>`, the same pattern as
+`stride run`. There is no separate server binary.
+
+| flag | meaning | default |
+|---|---|---|
+| `--model <path>` | the GGUF file to serve | required |
+| `--port <u16>` | TCP port | 8080 |
+| `--host <ip>` | address to bind, an IP address only | 127.0.0.1 |
+| `--auth-token <text>` | bearer token every request must carry | none |
+
+Each subcommand takes only its own flags. `--port` on `stride run`, or
+`--prompt` and the sampling flags on `stride serve`, are an unknown flag and a
+non-zero exit, never an ignored argument. `--host localhost` or any other name
+is a value error, because the bind policy below is decided on an address.
+`--auth-token ""` is a value error: an empty token would start a server that
+rejects every request.
+
+The server binds before it loads the model, so a bind policy error or a busy
+port is reported at once and not after the model has loaded. It prints no
+banner. A client that connects while the model loads waits in the listener
+backlog.
 
 ### Bind and auth policy
 

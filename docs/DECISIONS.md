@@ -10,7 +10,11 @@ decision: what was decided, the alternative that was rejected, and why.
 Order: the two broken tests first. Then P1 together with the latency reporting
 gap. Then H1, H2, H3, H4, then M1 to M7. Then the findings of the second audit
 report: N1 to N5, L1 to L5, S1 to S6, P2, and the stale SPEC-TOKENIZER.md
-ground-truth text. Then the Low findings. Each finding in its own round.
+ground-truth text. Then the weak timing bounds at
+`stride-bench/tests/gemv.rs:258`, `stride-bench/src/stream.rs:85` and `:103`,
+which only assert `as_nanos() > 0`. On a faster machine these do not fail under
+the timer mutants that fail them on the development box, so they guard nothing
+portably. Then the Low findings. Each finding in its own round.
 
 Rejected: fixing H1 before P1.
 Why: no shipped binary starts the server, so H1 and H2 are reachable only
@@ -212,3 +216,50 @@ Decided:
 Rejected: deleting the server cluster and the latency summary as dead code.
 Why: they are unwired and still wanted. The spec decision that needs them
 stands.
+
+## 2026-11-29, serve command and latency report
+
+Approved for P1 together with the latency reporting gap (entry 1).
+
+### 17. The serve command name
+
+Decided: the server starts with `stride serve --model <path>`, a second
+subcommand of the existing binary, the same pattern as `stride run`.
+
+Rejected: a separate `stride-serve` binary.
+Why: it would be a second executable with its own argument parser to keep in
+step with the first, and `cargo` already builds and locates the one binary for
+the tests.
+
+### 18. The serve port
+
+Decided: `--port` defaults to 8080. `--host` defaults to 127.0.0.1 and takes an
+IP address only. A non-loopback host without `--auth-token` is a named startup
+error. An empty `--auth-token` is a value error. The server binds before it
+loads the model and prints no banner. Each subcommand accepts only its own
+flags.
+
+Rejected: a required `--port` with no default.
+Why: loopback with a fixed default port is a safe start with no flag, and the
+bind policy already stops an exposed one. A required port adds a flag to every
+invocation and protects nothing the policy does not.
+
+Rejected: loading the model before binding.
+Why: a policy error or a busy port would then surface only after the multi
+second model load, and the refusal tests would need the model file.
+
+### 19. The latency surface
+
+Decided: latency is reported by `stride run` only, after generation, on stderr,
+as one `latency prefill_ns=` line and one `latency decode` line carrying count,
+min, median, p95, p99, max and spread, all in nanoseconds. With no decode
+samples the line is `latency decode count=0` and the exit status is zero. stdout
+stays the generated text alone. The HTTP path reports nothing.
+
+Rejected: reporting on stdout.
+Why: it breaks the CLI versus HTTP byte-equality gate, which compares the two
+outputs as like with like.
+
+Rejected: a non-standard latency field in the HTTP response.
+Why: the OpenAI response schema has no such field, and an extra one is a layer
+nobody asked for.
