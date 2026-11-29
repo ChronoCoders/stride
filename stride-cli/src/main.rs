@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::slice::Iter;
 
 use stride_forward::SampleConfig;
-use stride_generate::{Detokenizer, Generator, LatencyError};
+use stride_generate::{Detokenizer, Generator, LatencyError, Summary};
 use stride_gguf::Gguf;
 use stride_serve::Server;
 use stride_tokenizer::Tokenizer;
@@ -239,15 +239,18 @@ fn report_latency(generator: &mut Generator) -> Result<(), Box<dyn std::error::E
         generator.latency().prefill_ns()
     )?;
     match generator.latency_mut().summary() {
-        Ok(s) => writeln!(
-            err,
-            "latency decode count={} min_ns={} median_ns={} p95_ns={} p99_ns={} max_ns={} spread_ns={}",
-            s.count, s.min_ns, s.median_ns, s.p95_ns, s.p99_ns, s.max_ns, s.spread_ns
-        )?,
+        Ok(s) => writeln!(err, "{}", decode_line(&s))?,
         Err(LatencyError::Empty) => writeln!(err, "latency decode count=0")?,
         Err(e) => return Err(e.to_string().into()),
     }
     Ok(())
+}
+
+fn decode_line(s: &Summary) -> String {
+    format!(
+        "latency decode count={} min_ns={} median_ns={} p95_ns={} p99_ns={} max_ns={} spread_ns={}",
+        s.count, s.min_ns, s.median_ns, s.p95_ns, s.p99_ns, s.max_ns, s.spread_ns
+    )
 }
 
 /// Binds before loading the model, so a policy error or a busy port is reported
@@ -302,6 +305,23 @@ mod tests {
         assert_eq!(a.host, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(a.auth_token, None);
         assert_eq!(a.model, PathBuf::from("m.gguf"));
+    }
+
+    #[test]
+    fn decode_line_prints_each_statistic_under_its_own_name() {
+        let s = Summary {
+            count: 8,
+            min_ns: 1,
+            median_ns: 2,
+            p95_ns: 3,
+            p99_ns: 4,
+            max_ns: 5,
+            spread_ns: 2,
+        };
+        assert_eq!(
+            decode_line(&s),
+            "latency decode count=8 min_ns=1 median_ns=2 p95_ns=3 p99_ns=4 max_ns=5 spread_ns=2"
+        );
     }
 
     #[test]
