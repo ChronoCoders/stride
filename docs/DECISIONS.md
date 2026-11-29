@@ -181,6 +181,8 @@ Why: a pattern fixed at one site stays alive at its siblings.
 
 ### 14. Model tiers
 
+Superseded by entry 28.
+
 Decided: the UI offers three tiers (Presto, Andante, Largo), each backed by a
 real q4_0 GGUF model of the Llama-class architecture the engine supports. One
 exists today, Llama 3 8B Instruct. The models for the other two are decided in
@@ -343,6 +345,8 @@ path.
 
 ### 26. Model tier path
 
+Superseded by entry 28.
+
 Decided: after the audit the engine gains Q4_1 support, the tied output
 projection and `rope_freqs`, each as its own unit with its own oracle gate. The
 three tiers then become Llama 3.2 1B Instruct, Llama 3.2 3B Instruct and Llama 3
@@ -399,3 +403,27 @@ Why: stride has no backward pass or optimizer, and an 8B model is not practical
 to train on a CPU.
 
 Style can be taught by a merged adapter with no engine change.
+
+## 2026-11-29, one model and no desktop UI
+
+### 28. One model
+
+Decided: stride stays on Meta-Llama-3-8B-Instruct Q4_0 only. This supersedes
+entry 14 (model tiers) and entry 26 (model tier path). Both keep their text so
+the history reads. The Q4_1, tied output projection and `rope_freqs` units are
+therefore not built.
+
+Rejected: three tiers (Presto, Andante, Largo) on Llama 3.2 1B, Llama 3.2 3B
+and Llama 3 8B.
+Why: with the scope of stride fixed as a correctness-proven engine rather than a
+daily tool, three tiers cost three engine units and two validation rounds for
+models nobody will use day to day.
+
+### 29. No desktop UI for now
+
+Decided: no Tauri shell and no chat interface. The HTTP endpoint already serves
+any OpenAI-compatible client.
+
+Rejected: building the Tauri chat UI now.
+Why: a UI is only worth building if the clean-machine measurement shows latency
+usable for chat. Revisit after that measurement, as a new decision.
