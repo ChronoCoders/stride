@@ -310,17 +310,17 @@ mod tests {
     #[test]
     fn decode_line_prints_each_statistic_under_its_own_name() {
         let s = Summary {
-            count: 8,
+            count: 7,
             min_ns: 1,
             median_ns: 2,
             p95_ns: 3,
             p99_ns: 4,
             max_ns: 5,
-            spread_ns: 2,
+            spread_ns: 6,
         };
         assert_eq!(
             decode_line(&s),
-            "latency decode count=8 min_ns=1 median_ns=2 p95_ns=3 p99_ns=4 max_ns=5 spread_ns=2"
+            "latency decode count=7 min_ns=1 median_ns=2 p95_ns=3 p99_ns=4 max_ns=5 spread_ns=6"
         );
     }
 
