@@ -17,7 +17,7 @@ use std::io::{BufReader, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 
 use stride_forward::SampleConfig;
-use stride_generate::{Detokenizer, GenerateError, Generator};
+use stride_generate::{Capacity, Detokenizer, GenerateError, Generator, capacity_for};
 use stride_gguf::Gguf;
 use stride_tokenizer::Tokenizer;
 
@@ -71,6 +71,8 @@ pub enum RequestError {
     /// A field is missing, empty, or of the wrong type.
     BadField { field: &'static str, why: &'static str },
     Http(HttpError),
+    /// The prompt plus `max_tokens` does not fit in the model's context.
+    OverContext(String),
     Generation(String),
 }
 
@@ -81,7 +83,7 @@ impl RequestError {
             Self::MethodNotAllowed => 405,
             Self::TooLarge => 413,
             Self::Unauthorized => 401,
-            Self::BadJson(_) | Self::BadField { .. } => 400,
+            Self::BadJson(_) | Self::BadField { .. } | Self::OverContext(_) => 400,
             Self::Http(HttpError::TooLarge { .. }) => 413,
             Self::Http(_) => 400,
             Self::Generation(_) => 500,
@@ -94,7 +96,9 @@ impl RequestError {
             Self::MethodNotAllowed => "method_not_allowed",
             Self::TooLarge | Self::Http(HttpError::TooLarge { .. }) => "payload_too_large",
             Self::Unauthorized => "unauthorized",
-            Self::BadJson(_) | Self::BadField { .. } | Self::Http(_) => "invalid_request",
+            Self::BadJson(_) | Self::BadField { .. } | Self::Http(_) | Self::OverContext(_) => {
+                "invalid_request"
+            }
             Self::Generation(_) => "internal_error",
         }
     }
@@ -110,6 +114,7 @@ impl fmt::Display for RequestError {
             Self::BadJson(e) => write!(f, "malformed JSON: {e}"),
             Self::BadField { field, why } => write!(f, "field {field:?} {why}"),
             Self::Http(e) => write!(f, "{e}"),
+            Self::OverContext(m) => write!(f, "{m}"),
             Self::Generation(m) => write!(f, "generation failed: {m}"),
         }
     }
@@ -241,12 +246,12 @@ pub fn generate(
     gguf: &Gguf,
     tokenizer: &Tokenizer,
     request: &ChatRequest,
+    ids: &[u32],
+    capacity: Capacity,
     mut on_token: impl FnMut(&str) -> Result<(), std::io::Error>,
 ) -> Result<String, GenerateError> {
-    let ids = tokenizer.encode(&request.prompt, true)?;
-    let capacity = ids.len() + request.max_tokens + 1;
     let mut generator = Generator::new(gguf, tokenizer, capacity, request.seed)?;
-    generator.prefill(&ids)?;
+    generator.prefill(ids)?;
 
     let mut detok = Detokenizer::new();
     let mut chunk = String::with_capacity(64);
@@ -430,13 +435,25 @@ impl Server {
 
         let chat = parse_chat_request(&request.body)?;
 
+        // Decided before any response head, so a stream never sends a 200 and
+        // then an error.
+        let ids = tokenizer
+            .encode(&chat.prompt, true)
+            .map_err(|e| RequestError::Generation(e.to_string()))?;
+        let capacity = capacity_for(
+            ids.len(),
+            chat.max_tokens,
+            gguf.dims.context_length as usize,
+        )
+        .map_err(|e| RequestError::OverContext(e.to_string()))?;
+
         if chat.stream {
             let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
             stream
                 .write_all(head.as_bytes())
                 .map_err(|_| RequestError::Http(HttpError::Incomplete))?;
             let mut sink = stream.try_clone().map_err(|_| RequestError::Http(HttpError::Incomplete))?;
-            generate(gguf, tokenizer, &chat, |delta| {
+            generate(gguf, tokenizer, &chat, &ids, capacity, |delta| {
                 sink.write_all(stream_chunk(delta).as_bytes())?;
                 sink.flush()
             })
@@ -444,7 +461,7 @@ impl Server {
             let _ = stream.write_all(stream_tail().as_bytes());
             let _ = stream.flush();
         } else {
-            let text = generate(gguf, tokenizer, &chat, |_| Ok(()))
+            let text = generate(gguf, tokenizer, &chat, &ids, capacity, |_| Ok(()))
                 .map_err(|e| RequestError::Generation(e.to_string()))?;
             let body = completion_body(&text);
             let head = format!(

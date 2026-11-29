@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::slice::Iter;
 
 use stride_forward::SampleConfig;
-use stride_generate::{Detokenizer, Generator, LatencyError, Summary};
+use stride_generate::{Detokenizer, Generator, LatencyError, Summary, capacity_for};
 use stride_gguf::Gguf;
 use stride_serve::Server;
 use stride_tokenizer::Tokenizer;
@@ -193,7 +193,12 @@ fn run(args: &RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     let ids = tokenizer
         .encode(&args.prompt, true)
         .map_err(|e| e.to_string())?;
-    let capacity = ids.len() + args.max_tokens;
+    let capacity = capacity_for(
+        ids.len(),
+        args.max_tokens,
+        gguf.dims.context_length as usize,
+    )
+    .map_err(|e| e.to_string())?;
 
     let mut generator =
         Generator::new(&gguf, &tokenizer, capacity, args.seed).map_err(|e| e.to_string())?;

@@ -312,3 +312,65 @@ fn serve_checks_the_token_when_one_is_set() {
         "the correct token was refused"
     );
 }
+
+/// Posts `body` as it is and returns every byte the server sent back.
+fn post_body(addr: SocketAddr, body: &str) -> Vec<u8> {
+    let mut stream = TcpStream::connect(addr).expect("connect");
+    write!(
+        stream,
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .expect("write");
+    let mut out = Vec::new();
+    stream.read_to_end(&mut out).expect("read");
+    out
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
+}
+
+/// A prompt plus `max_tokens` over the context length is refused before any
+/// response head, so a stream never sends a 200 and then an error. The three
+/// bodies are the non-stream path, the stream path, and a `max_tokens` that
+/// converts to `usize::MAX`.
+#[test]
+fn a_request_over_the_context_length_is_a_400_with_no_200_before_it() {
+    let model = model_path();
+    let port = free_port();
+    let mut server = spawn(&["serve", "--model", &model, "--port", &port.to_string()]);
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().expect("address");
+    wait_listening(&mut server, addr);
+
+    let msg = "\"messages\":[{\"role\":\"user\",\"content\":\"The capital of France is\"}]";
+    let cases = [
+        (
+            "stream false, 100000",
+            format!("{{{msg},\"max_tokens\":100000,\"stream\":false}}"),
+        ),
+        (
+            "stream true, 100000",
+            format!("{{{msg},\"max_tokens\":100000,\"stream\":true}}"),
+        ),
+        ("1e300", format!("{{{msg},\"max_tokens\":1e300}}")),
+    ];
+    for (name, body) in cases {
+        let reply = post_body(addr, &body);
+        let text = String::from_utf8_lossy(&reply);
+        assert!(
+            reply.starts_with(b"HTTP/1.1 400"),
+            "{name}: expected a 400 first, got: {text}"
+        );
+        assert!(
+            !contains(&reply, "HTTP/1.1 200") && !contains(&reply, "200 OK"),
+            "{name}: a 200 went out: {text}"
+        );
+        assert!(
+            contains(&reply, "exceeds the model context length"),
+            "{name}: the reply does not name the cause: {text}"
+        );
+    }
+}

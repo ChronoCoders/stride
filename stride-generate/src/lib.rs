@@ -33,6 +33,13 @@ pub enum GenerateError {
     MissingKey { key: &'static str },
     /// The prompt plus the requested output exceeds the reserved capacity.
     TooLong { needed: usize, capacity: usize },
+    /// The prompt plus the requested output cannot fit in the model's context
+    /// window, or the sum does not fit in `usize`.
+    ExceedsContext {
+        prompt: usize,
+        max_tokens: usize,
+        context_length: usize,
+    },
     /// Prefill was given nothing to run.
     EmptyPrompt,
     /// A method was called before prefill.
@@ -57,6 +64,14 @@ impl fmt::Display for GenerateError {
                 f,
                 "the sequence needs {needed} positions but only {capacity} were reserved"
             ),
+            Self::ExceedsContext {
+                prompt,
+                max_tokens,
+                context_length,
+            } => write!(
+                f,
+                "a prompt of {prompt} tokens plus max_tokens {max_tokens} exceeds the model context length {context_length}"
+            ),
             Self::EmptyPrompt => write!(f, "the prompt encoded to no tokens"),
             Self::NotPrefilled => write!(f, "prefill has not run, so there are no logits"),
             Self::TrailingBytes { pending } => write!(
@@ -68,6 +83,32 @@ impl fmt::Display for GenerateError {
             }
             Self::Latency(e) => write!(f, "{e}"),
         }
+    }
+}
+
+/// The positions a generation may take. Only `capacity_for` builds one and
+/// `Generator::new` requires one, so no caller can change the capacity after
+/// the check.
+#[derive(Debug)]
+pub struct Capacity(usize);
+
+/// The positions a generation needs: one per prompt token, which prefill
+/// writes, and one per generated token, which each step writes. Rejects a
+/// total over `context_length`, and a sum that overflows. This is the only
+/// place the rule lives, so a caller checks it before it allocates or writes a
+/// response head.
+pub fn capacity_for(
+    prompt_len: usize,
+    max_tokens: usize,
+    context_length: usize,
+) -> Result<Capacity, GenerateError> {
+    match prompt_len.checked_add(max_tokens) {
+        Some(total) if total <= context_length => Ok(Capacity(total)),
+        _ => Err(GenerateError::ExceedsContext {
+            prompt: prompt_len,
+            max_tokens,
+            context_length,
+        }),
     }
 }
 
@@ -212,9 +253,10 @@ impl<'a> Generator<'a> {
     pub fn new(
         gguf: &'a Gguf,
         tokenizer: &Tokenizer,
-        capacity: usize,
+        capacity: Capacity,
         seed: u64,
     ) -> Result<Self, GenerateError> {
+        let capacity = capacity.0;
         let hidden = gguf.dims.embedding_length as usize;
         let n_head = gguf.dims.head_count as usize;
         let head_dim = hidden / n_head;
@@ -387,5 +429,15 @@ impl<'a> Generator<'a> {
         self.decoder.logits_into(&self.unembed, &mut self.logits)?;
         self.position += 1;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_returned_capacity_is_the_prompt_plus_max_tokens() {
+        assert_eq!(capacity_for(7, 5, 1000).expect("fits").0, 12);
     }
 }

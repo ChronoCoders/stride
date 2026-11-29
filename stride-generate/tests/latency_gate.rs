@@ -283,7 +283,7 @@ fn clear_keeps_the_reservation() {
 
 use std::path::Path;
 use stride_forward::SampleConfig;
-use stride_generate::Generator;
+use stride_generate::{Generator, capacity_for};
 use stride_gguf::Gguf;
 use stride_tokenizer::Tokenizer;
 
@@ -320,8 +320,13 @@ fn measure() -> Measured {
     let g = gguf();
     let tokenizer = Tokenizer::load(&g).expect("tokenizer");
     let ids = tokenizer.encode(PROMPT, true).expect("encode");
-    let mut generator =
-        Generator::new(&g, &tokenizer, ids.len() + DECODE_TOKENS + 1, 0).expect("generator");
+    let mut generator = Generator::new(
+        &g,
+        &tokenizer,
+        capacity_for(ids.len(), DECODE_TOKENS + 1, usize::MAX).expect("capacity"),
+        0,
+    )
+    .expect("generator");
 
     let t = Instant::now();
     generator.prefill(&ids).expect("prefill");

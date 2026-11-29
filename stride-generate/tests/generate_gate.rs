@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 
 use generate_reference::{EOS_ID, GREEDY_IDS, GREEDY_TEXT, PROMPT};
 use stride_forward::SampleConfig;
-use stride_generate::{Detokenizer, Generator};
+use stride_generate::{Detokenizer, Generator, capacity_for};
 use stride_gguf::Gguf;
 use stride_tokenizer::Tokenizer;
 
@@ -102,7 +102,8 @@ fn run() -> &'static Run {
         let g = gguf();
         let tokenizer = Tokenizer::load(&g).expect("tokenizer");
         let prompt_ids = tokenizer.encode(PROMPT, true).expect("encode");
-        let capacity = prompt_ids.len() + GREEDY_IDS.len() + 1;
+        let capacity =
+            capacity_for(prompt_ids.len(), GREEDY_IDS.len() + 1, usize::MAX).expect("capacity");
         let mut g_ = Generator::new(&g, &tokenizer, capacity, 0).expect("generator");
 
         g_.prefill(&prompt_ids).expect("prefill");
@@ -310,7 +311,13 @@ fn generation_stops_at_a_real_eos_without_feeding_or_emitting_it() {
                   The capital of France is<|eot_id|>\
                   <|start_header_id|>assistant<|end_header_id|>\n\n";
     let ids = tokenizer.encode(framed, true).expect("encode");
-    let mut g_ = Generator::new(&g, &tokenizer, ids.len() + 12, 0).expect("generator");
+    let mut g_ = Generator::new(
+        &g,
+        &tokenizer,
+        capacity_for(ids.len(), 12, usize::MAX).expect("capacity"),
+        0,
+    )
+    .expect("generator");
     g_.prefill(&ids).expect("prefill");
 
     let cfg = SampleConfig::greedy();
@@ -387,7 +394,13 @@ fn generation_is_reproducible_from_a_seed() {
 
     let mut out = Vec::new();
     for _ in 0..2 {
-        let mut g_ = Generator::new(&g, &tokenizer, ids.len() + 4, SEED).expect("generator");
+        let mut g_ = Generator::new(
+            &g,
+            &tokenizer,
+            capacity_for(ids.len(), 4, usize::MAX).expect("capacity"),
+            SEED,
+        )
+        .expect("generator");
         g_.prefill(&ids).expect("prefill");
         let mut got = Vec::new();
         for _ in 0..3 {
