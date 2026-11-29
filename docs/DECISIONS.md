@@ -183,8 +183,8 @@ Why: a pattern fixed at one site stays alive at its siblings.
 
 Decided: the UI offers three tiers (Presto, Andante, Largo), each backed by a
 real q4_0 GGUF model of the Llama-class architecture the engine supports. One
-exists today, Llama 3 8B Instruct. The other two are chosen after the
-clean-machine measurement.
+exists today, Llama 3 8B Instruct. The models for the other two are decided in
+entry 26.
 
 Rejected: a single model in the UI.
 Why: product decision.
@@ -325,3 +325,44 @@ outputs as like with like.
 Rejected: a non-standard latency field in the HTTP response.
 Why: the OpenAI response schema has no such field, and an extra one is a layer
 nobody asked for.
+
+## 2026-11-29, scalar fallback and model tiers
+
+### 25. Scalar fallback without AVX2
+
+Decided: when AVX2 is absent the engine runs the q4_0 GEMV on the scalar kernel
+(`stride-forward/src/linear.rs:36`). `simd::gemv` itself still returns a named
+`Unsupported` error and never dispatches to another kernel. The fallback path
+gets a test that also runs on an AVX2 machine, in the N1 round.
+
+Rejected: refusing to start without AVX2.
+Why: the scalar kernel is the reference the vector kernel is bit-identical to,
+so the output is the same. Refusing would stop a correct engine for speed alone.
+Fail-closed covers authorization, integrity and security, not a slower correct
+path.
+
+### 26. Model tier path
+
+Decided: after the audit the engine gains Q4_1 support, the tied output
+projection and `rope_freqs`, each as its own unit with its own oracle gate. The
+three tiers then become Llama 3.2 1B Instruct, Llama 3.2 3B Instruct and Llama 3
+8B Instruct. Each model goes through its own tokenizer and generation gate
+against llama.cpp before the README claims it.
+
+The facts behind this were checked against the real GGUF headers:
+
+- Qwen2.5 has architecture `qwen2`, which `stride-gguf/src/reader.rs:428`
+  refuses.
+- Mistral 7B v0.3 and Llama 3.1 8B have no plain Q4_0 file on bartowski.
+- Llama 3.2 1B and 3B Instruct Q4_0 have architecture `llama` and file type
+  q4_0. They contain Q4_1 tensors and have no `output.weight`, because the
+  output shares `token_embd`. They also carry a `rope_freqs.weight` tensor that
+  the engine does not read.
+
+Rejected: staying on one model.
+Why: the tiers need three models.
+
+Rejected: models of other architectures.
+Why: Qwen2.5 is refused by the architecture check, and the Mistral 7B and
+Llama 3.1 8B models have no plain Q4_0 file, so the only candidates that load
+are the Llama 3.2 pair.
