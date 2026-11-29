@@ -8,9 +8,10 @@ decision: what was decided, the alternative that was rejected, and why.
 ### 1. Fix order
 
 Order: the two broken tests first. Then P1 together with the latency reporting
-gap. Then H1, H2, H3, H4, then M1 to M7. Then one pattern-wide finding: integer
-parsing of untrusted wire input accepts a leading `+`, which neither grammar
-allows. `stride-serve/src/json.rs:246` reads the escape `\u+041` as `A`, and
+gap. Then H1, H2, then this finding: `serve_checks_the_token_when_one_is_set` failed
+once with a connection reset under load; find the cause and fix it. Then H3, H4,
+then M1 to M7. Then one pattern-wide finding: integer parsing of untrusted wire
+input accepts a leading `+`, which neither grammar allows. `stride-serve/src/json.rs:246` reads the escape `\u+041` as `A`, and
 `stride-serve/src/http.rs:102` reads `Content-Length: +5` as 5. The round covers
 every `from_str_radix` and `.parse` site on untrusted input. Those are the two
 above and `json.rs:376`, which parses a number only after the JSON number
@@ -460,3 +461,29 @@ superseded, keep their text.
 Rejected: fixing the model count before the measurement.
 Why: the count depends on the measured speed, and a model-support unit built
 first could be wasted.
+
+## 2026-11-29, H1 capacity check
+
+### 32. Capacity check before the response head (H1)
+
+Decided: `capacity_for` in `stride-generate` is the one place the rule lives. It
+takes the prompt length, `max_tokens` and the model `context_length`. It returns
+their sum, or `GenerateError::ExceedsContext` when the sum overflows `usize` or
+is over the limit. A sum equal to the limit is accepted. Entry 4 stays the
+decision. This entry records how it is applied.
+
+- The check runs before the response head. The server tokenizes once, calls the
+  function after parsing the request, and only then writes a head. A stream
+  therefore never sends a 200 and then an error.
+- The over-length case is a 400, with the same JSON error body as the other
+  request errors. The CLI calls the function before `Generator::new`, so a
+  rejected request allocates nothing, exits non-zero and writes nothing to
+  stdout.
+- The server's `+ 1` is removed. Prefill writes one position per prompt token
+  and each step writes one position, so `prompt + max_tokens` is exact.
+- `capacity_for` returns a `Capacity` type that `Generator::new` requires, so no
+  caller can change the capacity after the check.
+
+Rejected: checking inside `generate`, after the head.
+Why: in streaming mode the 200 head is already on the wire by then, so the
+client would get a success status followed by an error.

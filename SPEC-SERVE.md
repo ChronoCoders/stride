@@ -198,6 +198,10 @@ ignored: this process serves exactly the one model it was started with, and
 pretending to route would be a lie. Unknown fields are ignored, which is what
 OpenAI clients expect; unknown *paths* and wrong methods are not.
 
+A prompt plus `max_tokens` over the model context length, or a sum that
+overflows, is a 400 decided before any response head, so a stream never sends a
+200 and then an error.
+
 **Messages become a prompt by concatenation, with no chat template applied.**
 The contents of each message are joined with a single newline, in order, and
 roles are not templated into the text.
