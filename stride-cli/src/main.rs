@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::slice::Iter;
 
 use stride_forward::SampleConfig;
-use stride_generate::{Detokenizer, Generator};
+use stride_generate::{Detokenizer, Generator, LatencyError};
 use stride_gguf::Gguf;
 use stride_serve::Server;
 use stride_tokenizer::Tokenizer;
@@ -226,6 +226,27 @@ fn run(args: &RunArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     detok.finish().map_err(|e| e.to_string())?;
     writeln!(out)?;
+    report_latency(&mut generator)
+}
+
+/// Prefill and decode on stderr, after stdout is complete, so stdout stays the
+/// generated text alone. See SPEC-SERVE.md.
+fn report_latency(generator: &mut Generator) -> Result<(), Box<dyn std::error::Error>> {
+    let mut err = std::io::stderr().lock();
+    writeln!(
+        err,
+        "latency prefill_ns={}",
+        generator.latency().prefill_ns()
+    )?;
+    match generator.latency_mut().summary() {
+        Ok(s) => writeln!(
+            err,
+            "latency decode count={} min_ns={} median_ns={} p95_ns={} p99_ns={} max_ns={} spread_ns={}",
+            s.count, s.min_ns, s.median_ns, s.p95_ns, s.p99_ns, s.max_ns, s.spread_ns
+        )?,
+        Err(LatencyError::Empty) => writeln!(err, "latency decode count=0")?,
+        Err(e) => return Err(e.to_string().into()),
+    }
     Ok(())
 }
 
