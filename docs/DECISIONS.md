@@ -375,6 +375,8 @@ are the Llama 3.2 pair.
 
 ### 27. Coding-style adapters
 
+Superseded by entry 30.
+
 Goal: teach the models the owner's coding style and rules: no unwrap outside
 tests, the comments policy, naming and error messages.
 
@@ -408,6 +410,8 @@ Style can be taught by a merged adapter with no engine change.
 
 ### 28. One model
 
+Superseded by entry 31.
+
 Decided: stride stays on Meta-Llama-3-8B-Instruct Q4_0 only. This supersedes
 entry 14 (model tiers) and entry 26 (model tier path). Both keep their text so
 the history reads. The Q4_1, tied output projection and `rope_freqs` units are
@@ -427,3 +431,28 @@ any OpenAI-compatible client.
 Rejected: building the Tauri chat UI now.
 Why: a UI is only worth building if the clean-machine measurement shows latency
 usable for chat. Revisit after that measurement, as a new decision.
+
+## 2026-11-29, scope of stride and the model count
+
+### 30. Scope of stride
+
+Decided: stride is finished as a correctness-proven, dependency-free CPU
+inference engine. The remaining work is the audit, then the clean-machine
+latency measurement on bare metal, then the README. The coding-style adapter
+plan (entry 27) moves with the coding agent and is superseded by this entry. It
+keeps its text.
+
+Rejected: making stride the base of the owner's coding agent.
+Why: the coding agent is a separate GPU project.
+
+### 31. Model count is decided after the measurement
+
+Decided: the number of models is an open question. It is decided once, after
+the clean-machine measurement, from the measured speed. Until then the engine
+stays on Meta-Llama-3-8B-Instruct Q4_0 and no model-support unit is built. This
+supersedes entry 28 (one model). Entries 14 and 26, which entry 28 already
+superseded, keep their text.
+
+Rejected: fixing the model count before the measurement.
+Why: the count depends on the measured speed, and a model-support unit built
+first could be wasted.
