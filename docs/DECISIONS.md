@@ -48,7 +48,9 @@ failed. The steps are:
 - the instruction-file leak check
 
 Tracked git hooks enabled through `core.hooksPath` share one check library with
-the gate script. No CI.
+the gate script. No CI. The full suite runs with --test-threads=1 so only one
+process holds the model at a time; a parallel run of the model tests takes most
+of a 16 GB machine's memory.
 
 Rejected: a gate script with no hooks.
 Why: rules are enforced by machine, not by instruction. Without hooks a commit
