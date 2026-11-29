@@ -345,6 +345,23 @@ model-backed boundary tests killed two of the three. That gap is the same shape
 as the vacuous EOS assertion in SPEC-GENERATE.md: a test that appears to cover
 a property while never touching the code that implements it.
 
+### Mutation record for the parser and reader tests
+
+`stride-serve/tests/json.rs` and `stride-serve/tests/http.rs` were run against
+136 mutants of `json.rs` and `http.rs`, one per rejection branch and per
+accepted-input branch. 133 are caught. Three survive and are equivalent, each
+shown by demonstration:
+
+- The exponent digit requirement in the number reader. A text ending in `e`,
+  `E`, `e+` or `e-` is refused by `f64::from_str` as well, which was checked on
+  seven such texts, and the error carries the same offset.
+- The `ok_or` on the method in the request line reader. `str::split` always
+  yields a first item, so the branch cannot be reached.
+- The `ok_or` on the target. Without it the target becomes the empty string,
+  and the next check refuses that with the same error.
+
+All three are redundant guards in the source and stay in place.
+
 ## Constraints
 
 - Zero third-party runtime dependencies.
