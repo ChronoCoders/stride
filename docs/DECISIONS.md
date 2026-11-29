@@ -21,7 +21,10 @@ ground-truth text. Then the weak timing bounds at
 `stride-bench/tests/gemv.rs:258`, `stride-bench/src/stream.rs:85` and `:103`,
 which only assert `as_nanos() > 0`. On a faster machine these do not fail under
 the timer mutants that fail them on the development box, so they guard nothing
-portably. Then the remaining Low findings. Each finding in its own round.
+portably. Then the remaining Low findings, which include
+two recorded here and not fixed now: the `stride-bench` printed labels (min,
+median, p99) have no test, and the `SPEC.md` opening is stale because it says
+bandwidth probe and inference out of scope. Each finding in its own round.
 
 Rejected: fixing H1 before P1.
 Why: no shipped binary starts the server, so H1 and H2 are reachable only
@@ -222,7 +225,8 @@ Decided:
   needs it as the reference the cached path is proven equal to.
 - The server cluster and `Latency::summary` are not deleted. SPEC-SERVE.md
   promises a `stride serve` command with `--host` and `--auth-token`, and
-  latency reporting, and none of it is wired. Wiring them is P1.
+  latency reporting, and none of it is wired. Wiring them is P1. (Wired later
+  in c22681d and 0e1a519.)
 
 Rejected: deleting the server cluster and the latency summary as dead code.
 Why: they are unwired and still wanted. The spec decision that needs them
@@ -438,7 +442,7 @@ usable for chat. Revisit after that measurement, as a new decision.
 
 Decided: stride is finished as a correctness-proven, dependency-free CPU
 inference engine. The remaining work is the audit, then the clean-machine
-latency measurement on bare metal, then the README. The coding-style adapter
+latency measurement on bare metal, then the README final pass (a README exists since 4865d58). The coding-style adapter
 plan (entry 27) moves with the coding agent and is superseded by this entry. It
 keeps its text.
 
