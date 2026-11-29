@@ -8,13 +8,20 @@ decision: what was decided, the alternative that was rejected, and why.
 ### 1. Fix order
 
 Order: the two broken tests first. Then P1 together with the latency reporting
-gap. Then H1, H2, H3, H4, then M1 to M7. Then the findings of the second audit
-report: N1 to N5, L1 to L5, S1 to S6, P2, and the stale SPEC-TOKENIZER.md
+gap. Then H1, H2, H3, H4, then M1 to M7. Then one pattern-wide finding: integer
+parsing of untrusted wire input accepts a leading `+`, which neither grammar
+allows. `stride-serve/src/json.rs:246` reads the escape `\u+041` as `A`, and
+`stride-serve/src/http.rs:102` reads `Content-Length: +5` as 5. The round covers
+every `from_str_radix` and `.parse` site on untrusted input. Those are the two
+above and `json.rs:376`, which parses a number only after the JSON number
+grammar has been scanned and so needs a test and no change. This finding
+absorbs the Low finding about `Content-Length` accepting `+5`. Then the findings
+of the second audit report: N1 to N5, L1 to L5, S1 to S6, P2, and the stale SPEC-TOKENIZER.md
 ground-truth text. Then the weak timing bounds at
 `stride-bench/tests/gemv.rs:258`, `stride-bench/src/stream.rs:85` and `:103`,
 which only assert `as_nanos() > 0`. On a faster machine these do not fail under
 the timer mutants that fail them on the development box, so they guard nothing
-portably. Then the Low findings. Each finding in its own round.
+portably. Then the remaining Low findings. Each finding in its own round.
 
 Rejected: fixing H1 before P1.
 Why: no shipped binary starts the server, so H1 and H2 are reachable only
@@ -199,9 +206,11 @@ opening it to fix a tolerance mismatch costs more than it buys.
 
 Decided:
 
-- The five items with no caller anywhere (`Decoder::cache_mut`,
-  `Generator::latency_mut`, `Gguf::tensor_names`, `Value::as_f64`,
-  `Value::as_bool`) are deleted.
+- The four items with no caller anywhere (`Decoder::cache_mut`,
+  `Gguf::tensor_names`, `Value::as_f64`, `Value::as_bool`) are deleted.
+  `Generator::latency_mut` is kept: since 0e1a519 the latency report in
+  `stride-cli/src/main.rs` calls it, because `Latency::summary` sorts in place
+  into reserved scratch and so needs `&mut`.
 - Each accessor called only by tests is deleted where its test can be rewritten
   through the real API. Any that cannot gets its reason written here when that
   round is done.
@@ -233,22 +242,75 @@ the tests.
 
 ### 18. The serve port
 
-Decided: `--port` defaults to 8080. `--host` defaults to 127.0.0.1 and takes an
-IP address only. A non-loopback host without `--auth-token` is a named startup
-error. An empty `--auth-token` is a value error. The server binds before it
-loads the model and prints no banner. Each subcommand accepts only its own
-flags.
+Decided: `--port` defaults to 8080.
 
 Rejected: a required `--port` with no default.
 Why: loopback with a fixed default port is a safe start with no flag, and the
 bind policy already stops an exposed one. A required port adds a flag to every
 invocation and protects nothing the policy does not.
 
+### 19. The serve host
+
+Decided: `--host` defaults to 127.0.0.1 and takes an IP address only. A
+non-loopback host without `--auth-token` is a named startup error.
+
+Rejected: a default that binds every interface.
+Why: an open port that serves text generation to anyone who finds it is not a
+default (SPEC-SERVE.md, bind and auth policy).
+
+Rejected: accepting host names such as `localhost`.
+Why: the bind policy is decided on an address, so a name would need a lookup
+before the policy could run.
+
+Recorded after the fact. Neither alternative was written down when this was
+decided. Both reasons come from SPEC-SERVE.md.
+
+### 20. An empty auth token
+
+Decided: `--auth-token ""` is a value error at parse time.
+
+Rejected: accepting it.
+Why: an empty token would start a server that rejects every request, so it is
+up and unusable.
+
+Recorded after the fact. The alternative is from the report made before the
+serve commit.
+
+### 21. Bind before model load
+
+Decided: the server binds before it loads the model.
+
 Rejected: loading the model before binding.
 Why: a policy error or a busy port would then surface only after the multi
 second model load, and the refusal tests would need the model file.
 
-### 19. The latency surface
+### 22. No startup banner
+
+Decided: `stride serve` prints nothing when it starts.
+
+Rejected: a listening banner.
+Why: none was asked for. Binding first makes a successful connect a sufficient
+readiness check, which is what the tests poll. The cost is that the server is
+silent during the model load.
+
+Recorded after the fact. The alternative is inferred from the report made
+before the serve commit, which said only that no banner would be printed.
+
+### 23. Flags per subcommand
+
+Decided: each subcommand accepts only its own flags. `--port` on `run`, or
+`--prompt` and the sampling flags on `serve`, are an unknown flag and a non-zero
+exit.
+
+Rejected: shared parsing that accepts every flag and ignores the ones a
+subcommand does not use.
+Why: that is the silent drop the parser forbids. A dropped flag leaves the user
+believing a setting took effect.
+
+Recorded after the fact. The alternative is from the report made before the
+serve commit.
+
+### 24. The latency surface
 
 Decided: latency is reported by `stride run` only, after generation, on stderr,
 as one `latency prefill_ns=` line and one `latency decode` line carrying count,
